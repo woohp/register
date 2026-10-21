@@ -463,7 +463,7 @@ def _scale_then_rotate(
     Q = rows.swapaxes(-2, -1) @ (rows / variances[..., None])
 
     cos_sin = np.linalg.eigh(Q)[1][..., :, -1]
-    c, s = cos_sin[..., 0], cos_sin[..., 1]
+    c, s = np.unstack(cos_sin, axis=-1)
     R = np.stack([np.stack([c, s], axis=-1), np.stack([-s, c], axis=-1)], axis=-2)
     scales = (rows @ cos_sin[..., None]) / variances[..., None]
     return scales * R
@@ -604,6 +604,15 @@ class PerspectiveTransform(Transform):
         H /= H[..., -1:, -1:]
         return H.swapaxes(-2, -1)
 
+    def estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
+        # A 4-point sample determines H exactly, so skip the per-sample SVD (numpy's
+        # batched SVD is slow for tiny matrices): map the projective basis onto each
+        # point set in closed form and compose. Degenerate samples come out non-finite.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            H = _from_basis(Y) @ _adjugate(_from_basis(A[..., 0, :2]))
+            H /= H[..., -1:, -1:]
+        return H.swapaxes(-2, -1).astype(np.float32)
+
     @staticmethod
     def transform_points(A: f32Array, T: f32Array) -> f32Array:
         Y_hat = A[..., 0, :3] @ T
@@ -654,3 +663,21 @@ class PerspectiveTransform(Transform):
                 flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
             ),
         )
+
+
+def _from_basis(P: f32Array) -> NDArray[np.float64]:
+    """Homography mapping e1, e2, e3 and (1, 1, 1) onto the four points P[..., 4, 2].
+
+    Its columns are p1, p2, p3 (homogeneous), scaled to sum to p4. The scales solve a
+    3x3 system; the adjugate gives them up to a common factor, which H can absorb.
+    """
+    points = np.concatenate([P, np.ones_like(P[..., :1])], axis=-1).astype(np.float64)
+    M = points[..., :3, :].swapaxes(-2, -1)
+    scales = _adjugate(M) @ points[..., 3, :, None]
+    return M * scales.swapaxes(-2, -1)
+
+
+def _adjugate(M: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Adjugate of each 3x3 matrix: its inverse times its determinant."""
+    c0, c1, c2 = np.unstack(M, axis=-1)
+    return np.stack([np.cross(c1, c2), np.cross(c2, c0), np.cross(c0, c1)], axis=-2)

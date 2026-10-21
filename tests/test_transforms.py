@@ -383,6 +383,23 @@ def test_estimate_perspective_transform(batch_size: int | None) -> None:
     )
 
 
+def test_perspective_estimate_sample_matches_the_least_squares_solution() -> None:
+    # The closed-form 4-point solve must agree with estimate's SVD on minimal samples.
+    rng = np.random.default_rng(0)
+    X = rng.uniform(0, 1, (100, 4, 2)).astype(np.float32)
+    Y = (X + rng.normal(0, 0.1, X.shape)).astype(np.float32)
+    perspective = transforms.PerspectiveTransform()
+    A = perspective.expand(X, Y)
+
+    closed_form = perspective.estimate_sample(A, Y)
+    np.testing.assert_allclose(
+        closed_form, perspective.estimate(A, Y, uniform_weights(Y)), atol=1e-3
+    )
+    np.testing.assert_allclose(
+        perspective.transform_points(A, closed_form), Y, atol=1e-3
+    )
+
+
 @pytest.mark.parametrize(
     "transform",
     [
