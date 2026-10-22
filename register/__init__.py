@@ -1,6 +1,6 @@
+import itertools
 import math
-import operator
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Sequence
 from typing import cast
 
@@ -105,15 +105,20 @@ def _strongest_per_scale(
     smaller in the photo than in the template, exactly the coarse template keypoints
     that match it.
     """
-    taken_per_scale: Counter[int] = Counter()
-    turns = []
+    by_scale: defaultdict[int, list[cv2.KeyPoint]] = defaultdict(list)
     for keypoint in sorted(keypoints, key=lambda kp: kp.response, reverse=True):
-        scale = round(math.log2(keypoint.size))
-        turns.append((taken_per_scale[scale], keypoint))
-        taken_per_scale[scale] += 1
-    # A stable sort keeps the strongest first among keypoints with the same turn.
-    turns.sort(key=operator.itemgetter(0))
-    return [keypoint for _, keypoint in turns[:limit]]
+        by_scale[round(math.log2(keypoint.size))].append(keypoint)
+    rounds = itertools.zip_longest(*by_scale.values())
+    taken = (
+        keypoint
+        for round_ in rounds
+        for keypoint in sorted(
+            (kp for kp in round_ if kp is not None),
+            key=lambda kp: kp.response,
+            reverse=True,
+        )
+    )
+    return list(itertools.islice(taken, limit))
 
 
 def do_match(
