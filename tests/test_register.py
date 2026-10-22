@@ -33,6 +33,19 @@ def test_register_featureless_image_raises() -> None:
         register.register_image(blank, template, AffineTransform())
 
 
+def test_keypoint_cap_keeps_every_scale() -> None:
+    # Strong fine-scale keypoints would crowd weaker coarse ones out of a global cap.
+    fine = [cv2.KeyPoint(float(x), 0.0, 8.0, -1, 100.0 + x) for x in range(50)]
+    coarse = [cv2.KeyPoint(float(x), 0.0, 64.0, -1, 10.0 + x) for x in range(5)]
+
+    kept = register._strongest_per_scale(fine + coarse, 20)
+
+    assert len(kept) == 20
+    assert sorted(kp.response for kp in kept if kp.size == 64) == [10, 11, 12, 13, 14]
+    fine_kept = sorted(kp.response for kp in kept if kp.size == 8)
+    assert fine_kept == [100.0 + x for x in range(35, 50)]  # the strongest fine ones
+
+
 @pytest.mark.parametrize(
     "transform",
     [

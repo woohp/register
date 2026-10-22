@@ -1,3 +1,6 @@
+import math
+import operator
+from collections import Counter
 from collections.abc import Sequence
 from typing import cast
 
@@ -8,7 +11,7 @@ from numpy.typing import NDArray
 from .transforms import Transform
 
 TARGET_MAX_SIZE = 1_200
-MAX_KEYPOINTS = 2_000  # strongest BRISK responses kept per image
+MAX_KEYPOINTS = 2_000  # BRISK keypoints kept per image, shared across scales
 DESCRIPTOR_BITS = 512
 # Hamming-distance margins (in bits) by which a match must beat the runner-up:
 # an image keypoint's best template match must be clearly better than its second best,
@@ -75,10 +78,9 @@ def detect_features(image: u8Array) -> tuple[f32Array, u8Array]:
     # 5.0 is OpenCV's documented TEBLID sampling scale for BRISK keypoints.
     processor = cv2.xfeatures2d.TEBLID.create(5.0, cv2.xfeatures2d.TEBLID_SIZE_512_BITS)
 
-    keypoints: Sequence[cv2.KeyPoint] = sorted(
-        detector.detect(small_image, None), key=lambda kp: kp.response, reverse=True
+    keypoints: Sequence[cv2.KeyPoint] = _strongest_per_scale(
+        detector.detect(small_image, None), MAX_KEYPOINTS
     )
-    keypoints = keypoints[:MAX_KEYPOINTS]
     keypoints, descriptors = processor.compute(small_image, keypoints)
 
     if not keypoints:  # descriptors is None rather than an empty array in this case
@@ -91,6 +93,27 @@ def detect_features(image: u8Array) -> tuple[f32Array, u8Array]:
     ratio = TARGET_MAX_SIZE / max_size
     keypoints_array = ((keypoints_array + 0.5) / ratio - 0.5) / max_size
     return keypoints_array, cast(u8Array, descriptors)
+
+
+def _strongest_per_scale(
+    keypoints: Sequence[cv2.KeyPoint], limit: int
+) -> list[cv2.KeyPoint]:
+    """Keep up to `limit` keypoints, taking turns across scales, strongest first.
+
+    Scales are octaves of keypoint size. Responses are not comparable across scales,
+    and keeping the strongest overall can drop whole scales: when the page is much
+    smaller in the photo than in the template, exactly the coarse template keypoints
+    that match it.
+    """
+    taken_per_scale: Counter[int] = Counter()
+    turns = []
+    for keypoint in sorted(keypoints, key=lambda kp: kp.response, reverse=True):
+        scale = round(math.log2(keypoint.size))
+        turns.append((taken_per_scale[scale], keypoint))
+        taken_per_scale[scale] += 1
+    # A stable sort keeps the strongest first among keypoints with the same turn.
+    turns.sort(key=operator.itemgetter(0))
+    return [keypoint for _, keypoint in turns[:limit]]
 
 
 def do_match(
