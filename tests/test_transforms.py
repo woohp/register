@@ -12,103 +12,33 @@ def uniform_weights(Y: NDArray[np.float32]) -> NDArray[np.float32]:
     return np.ones(Y.shape[:-1], dtype=np.float32)
 
 
-@pytest.mark.parametrize("batch_size", [None, 5])
-def test_estimate_rigid_transform(batch_size: int | None) -> None:
+@pytest.mark.parametrize("batch_shape", [(), (5,)])
+@pytest.mark.parametrize(
+    "transform", [transforms.RigidTransform(), transforms.SimilarityTransform()]
+)
+def test_estimate_rigid_and_similarity(
+    transform: transforms.Transform, batch_shape: tuple[int, ...]
+) -> None:
     rng = np.random.default_rng(0)
-    T: NDArray[np.float32]
-    A: NDArray[np.float32]
-    expected_shape: tuple[int, ...]
+    X = rng.standard_normal((*batch_shape, 91, 2)).astype(np.float32)
+    angles = rng.uniform(-np.pi, np.pi, batch_shape)
+    c, s = np.cos(angles), np.sin(angles)
+    linear = np.stack([c, s, -s, c], axis=-1).reshape(*batch_shape, 2, 2)
+    if isinstance(transform, transforms.SimilarityTransform):
+        linear *= rng.uniform(0.1, 10, (*batch_shape, 1, 1))
+    translation = rng.uniform(-10, 10, (*batch_shape, 1, 2))
+    T = np.concatenate([translation, linear], axis=-2).astype(np.float32)
 
+    Y = X @ T[..., 1:, :] + T[..., :1, :]
+    estimated = transform._estimate(transform._expand(X), Y, uniform_weights(Y))
+    np.testing.assert_allclose(estimated, T, rtol=0, atol=1e-5, strict=True)
+
+
+def test_rigid_transform_cannot_fit_uniform_scale() -> None:
+    X = np.array([[0, 0], [1, 0], [0, 1]], dtype=np.float32)
     rigid = transforms.RigidTransform()
-
-    if batch_size is None:
-        theta = 1.234
-        tx_val: float = -3.0
-        ty_val: float = 5.0
-        T = np.array(
-            [
-                [tx_val, math.cos(theta), -math.sin(theta)],
-                [ty_val, math.sin(theta), math.cos(theta)],
-            ],
-            dtype=np.float32,
-        ).T
-        A = rng.standard_normal((91, 3)).astype(np.float32)
-        expected_shape = (3, 2)
-    else:
-        tx = rng.uniform(-10, 10, (batch_size,))
-        ty = rng.uniform(-10, 10, (batch_size,))
-        thetas = rng.uniform(-np.pi, np.pi, (batch_size,))
-        T = np.array(
-            [
-                [tx, np.cos(thetas), -np.sin(thetas)],
-                [ty, np.sin(thetas), np.cos(thetas)],
-            ],
-            dtype=np.float32,
-        ).transpose(2, 1, 0)
-        A = rng.standard_normal((batch_size, 91, 3)).astype(np.float32)
-        expected_shape = (batch_size, 3, 2)
-
-    A[..., 0] = 1
-    Y = A @ T
-
-    estimated_T = rigid._estimate(A, Y, uniform_weights(Y))
-    assert estimated_T.shape == expected_shape
-    np.testing.assert_array_almost_equal(estimated_T, T, 5)
-    assert estimated_T.dtype == np.float32
-
-    if batch_size is None:
-        T_scaled = T.copy()
-        T_scaled[1:] *= 2
-        Y_scaled = A @ T_scaled
-        estimated_T_scaled = rigid._estimate(A, Y_scaled, uniform_weights(Y_scaled))
-        assert not np.allclose(estimated_T_scaled, T_scaled, atol=1e-5)
-
-
-@pytest.mark.parametrize("batch_size", [None, 5])
-def test_estimate_similarity_transform(batch_size: int | None) -> None:
-    rng = np.random.default_rng(0)
-    T: NDArray[np.float32]
-    A: NDArray[np.float32]
-    expected_shape: tuple[int, ...]
-
-    similarity = transforms.SimilarityTransform()
-
-    if batch_size is None:
-        theta = 1.234
-        tx_val: float = -3.0
-        ty_val: float = 5.0
-        scale = 0.123
-        T = np.array(
-            [
-                [tx_val, math.cos(theta) * scale, -math.sin(theta) * scale],
-                [ty_val, math.sin(theta) * scale, math.cos(theta) * scale],
-            ],
-            dtype=np.float32,
-        ).T
-        A = rng.standard_normal((91, 3)).astype(np.float32)
-        expected_shape = (3, 2)
-    else:
-        tx = rng.uniform(-10, 10, (batch_size,))
-        ty = rng.uniform(-10, 10, (batch_size,))
-        thetas = rng.uniform(-np.pi, np.pi, (batch_size,))
-        scales = rng.uniform(0.1, 10, (batch_size,))
-        T = np.array(
-            [
-                [tx, np.cos(thetas) * scales, -np.sin(thetas) * scales],
-                [ty, np.sin(thetas) * scales, np.cos(thetas) * scales],
-            ],
-            dtype=np.float32,
-        ).transpose(2, 1, 0)
-        A = rng.standard_normal((batch_size, 91, 3)).astype(np.float32)
-        expected_shape = (batch_size, 3, 2)
-
-    A[..., 0] = 1
-    Y = A @ T
-
-    estimated_T = similarity._estimate(A, Y, uniform_weights(Y))
-    assert estimated_T.shape == expected_shape
-    np.testing.assert_array_almost_equal(estimated_T, T, 5)
-    assert estimated_T.dtype == np.float32
+    T = rigid._estimate(rigid._expand(X), 2 * X, uniform_weights(X))
+    np.testing.assert_allclose(T[1:], np.eye(2), atol=1e-6)
 
 
 def test_similarity_transform_uses_least_squares_uniform_scale_with_noise() -> None:
@@ -140,77 +70,27 @@ def test_similarity_transform_uses_least_squares_uniform_scale_with_noise() -> N
 
 
 def test_similarity_transform_does_not_fit_anisotropic_scale() -> None:
-    rng = np.random.default_rng(0)
-    theta = 1.234
-    tx: float = -3.0
-    ty: float = 5.0
-    sx, sy = 0.123, 0.456
-    c, s = math.cos(theta), math.sin(theta)
-
-    D = np.array([[sx, 0], [0, sy]], dtype=np.float32)
-    R = np.array([[c, -s], [s, c]], dtype=np.float32)
-    M = R.T @ D
-    t = np.array([[tx, ty]], dtype=np.float32)
-    T = np.concatenate([t, M], axis=0)
-
-    A = rng.standard_normal((91, 3)).astype(np.float32)
-    A[..., 0] = 1
-    Y = A @ T
-
+    # The axes stretch differently, but the fitted singular values must agree.
+    X = np.random.default_rng(0).standard_normal((91, 2)).astype(np.float32)
+    Y = X * np.array([0.123, 0.456], dtype=np.float32)
     similarity = transforms.SimilarityTransform()
-    estimated_T = similarity._estimate(A, Y, uniform_weights(Y))
-    estimated_M = estimated_T[1:]
-    estimated_MTM = estimated_M.T @ estimated_M
-
-    assert not np.allclose(estimated_T, T, atol=1e-5)
-    assert estimated_MTM[0, 1] == pytest.approx(0.0, abs=1e-5)
-    assert estimated_MTM[0, 0] == pytest.approx(estimated_MTM[1, 1], abs=1e-5)
+    T = similarity._estimate(similarity._expand(X), Y, uniform_weights(Y))
+    sx, sy = np.linalg.svd(T[1:], compute_uv=False)
+    assert sx == pytest.approx(sy, abs=1e-5)
 
 
-def test_anisotropic_similarity_transform_rotate_then_scale() -> None:
-    rng = np.random.default_rng(0)
-    theta = 1.234
-    tx: float = -3.0
-    ty: float = 5.0
-    sx, sy = 0.123, 0.456
-    c, s = math.cos(theta), math.sin(theta)
+@pytest.mark.parametrize("scale_first", [True, False])
+def test_estimate_anisotropic_similarity(scale_first: bool) -> None:
+    X = np.random.default_rng(0).standard_normal((91, 2)).astype(np.float32)
+    c, s = math.cos(1.234), math.sin(1.234)
+    R = np.array([[c, s], [-s, c]])
+    D = np.diag([0.123, 0.456])
+    T = np.vstack([[-3, 5], D @ R if scale_first else R @ D]).astype(np.float32)
+    Y = X @ T[1:] + T[0]
 
-    D = np.array([[sx, 0], [0, sy]], dtype=np.float32)
-    R = np.array([[c, -s], [s, c]], dtype=np.float32)
-    M = R.T @ D
-    t = np.array([[tx, ty]], dtype=np.float32)
-    T = np.concatenate([t, M], axis=0)
-
-    A = rng.standard_normal((91, 3)).astype(np.float32)
-    A[..., 0] = 1
-    Y = A @ T
-
-    anisotropic = transforms.AnisotropicSimilarityTransform()
-    estimated_T = anisotropic._estimate(A, Y, uniform_weights(Y))
-    np.testing.assert_array_almost_equal(estimated_T, T, 5)
-
-
-def test_anisotropic_similarity_transform_scale_then_rotate() -> None:
-    rng = np.random.default_rng(0)
-    theta = 1.234
-    tx: float = -3.0
-    ty: float = 5.0
-    sx, sy = 0.123, 0.456
-    c, s = math.cos(theta), math.sin(theta)
-
-    D = np.array([[sx, 0], [0, sy]], dtype=np.float32)
-    R = np.array([[c, -s], [s, c]], dtype=np.float32)
-    M = D @ R.T
-    t = np.array([[tx, ty]], dtype=np.float32)
-    T = np.concatenate([t, M], axis=0)
-
-    A = rng.standard_normal((91, 3)).astype(np.float32)
-    A[..., 0] = 1
-    Y = A @ T
-
-    anisotropic = transforms.AnisotropicSimilarityTransform()
-    estimated_T = anisotropic._estimate(A, Y, uniform_weights(Y))
-    np.testing.assert_array_almost_equal(estimated_T, T, 5)
+    transform = transforms.AnisotropicSimilarityTransform()
+    estimated = transform._estimate(transform._expand(X), Y, uniform_weights(Y))
+    np.testing.assert_allclose(estimated, T, rtol=0, atol=1e-5, strict=True)
 
 
 @pytest.mark.parametrize("scale_first", [True, False])
