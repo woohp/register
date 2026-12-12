@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import cast
 
 import cv2
@@ -103,6 +104,18 @@ def test_register_rescaled_copy_maps_pixel_centers(scale: float) -> None:
     np.testing.assert_allclose(
         image_points, (template_points + 0.5) * scale - 0.5, atol=0.15
     )
+
+
+def test_features_and_matches_compare_by_identity() -> None:
+    features = register.Features(
+        points=np.eye(2, dtype=np.float32),
+        descriptors=np.array([[0, 0], [255, 255]], dtype=np.uint8),
+    )
+    matches = register.match_features(features, features)
+    for result in (features, matches):
+        other = deepcopy(result)
+        assert result != other
+        assert len({result, other}) == 2
 
 
 def test_match_features_keeps_only_mutual_nearest_neighbors() -> None:
