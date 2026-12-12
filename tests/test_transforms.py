@@ -1,6 +1,7 @@
 import math
 from collections.abc import Callable
 
+import cv2
 import numpy as np
 import pytest
 from numpy.typing import NDArray
@@ -216,6 +217,57 @@ def test_estimate_quadratic_bernstein_transform() -> None:
 
 
 @pytest.mark.parametrize(
+    ("bend", "tilt"), [(0.0, 0.0), (0.0, 0.45), (0.2, 0.0), (0.2, 0.45)]
+)
+def test_rational_bernstein_recovers_held_out_points(bend: float, tilt: float) -> None:
+    # Identity, homography, polynomial and a warp that needs both terms.
+    def warp(X: NDArray[np.float32]) -> NDArray[np.float32]:
+        return (
+            (X + bend * X[:, ::-1] ** 2) / (1 + tilt * (X[:, :1] - 0.5 * X[:, 1:]))
+        ).astype(np.float32)
+
+    rng = np.random.default_rng(0)
+    X = rng.random((120, 2), dtype=np.float32)
+    Y = warp(X) + rng.normal(0, 0.001, X.shape).astype(np.float32)
+    Y[rng.choice(len(X), 30, replace=False)] = rng.random((30, 2))
+    model = transforms.RationalBernsteinTransform().fit(X, Y, uniform_weights(Y))
+    assert math.isfinite(model.loss_)
+    points = rng.random((200, 2), dtype=np.float32)
+    error = np.linalg.norm(model.transform_points(points) - warp(points), axis=1)
+    assert error.mean() < 0.001
+
+
+def test_rational_bernstein_identity_has_constant_depth() -> None:
+    # Many denominators reproduce identity exactly. Even without a distortion
+    # penalty, the conditioning ridge should prefer the one with no slope.
+    X = np.random.default_rng(0).random((50, 2), dtype=np.float32)
+    model = transforms.RationalBernsteinTransform(reg=0).fit(X, X, uniform_weights(X))
+    assert math.isfinite(model.loss_)
+    np.testing.assert_allclose(model.matrix_[-1], 0, atol=1e-4)
+
+
+def test_rational_bernstein_rejects_poles_even_without_regularization() -> None:
+    model = transforms.RationalBernsteinTransform(reg=0)
+    T = np.zeros((model.min_samples, 2), dtype=np.float32)
+    T[-1] = [-0.6, -0.5]  # positive at three corners, negative at (1, 1)
+    assert np.isinf(model._penalty(T))
+
+
+def test_rational_bernstein_warp_matches_point_mapping() -> None:
+    # Non-square shapes, unequal scales and nonconstant depth exercise both axes.
+    model = transforms.RationalBernsteinTransform(degrees=1)
+    model.matrix_ = np.array(
+        [[0, 0], [1, 0], [0, 1], [1, 1], [0.25, 0.5]], dtype=np.float32
+    )
+    image = np.arange(24 * 32, dtype=np.uint8).reshape(24, 32)
+    y, x = np.mgrid[:8, :16]
+    points = np.stack([x, y], axis=-1).astype(np.float32) / np.float32(16)
+    coords = model.transform_points(points) * 32
+    expected = cv2.remap(image, coords[..., 0], coords[..., 1], cv2.INTER_LINEAR)
+    np.testing.assert_array_equal(model.warp(image, (8, 16)), expected)
+
+
+@pytest.mark.parametrize(
     "transform",
     [
         transforms.PerspectiveTransform(),
@@ -224,6 +276,7 @@ def test_estimate_quadratic_bernstein_transform() -> None:
         transforms.SimilarityTransform(),
         transforms.AnisotropicSimilarityTransform(),
         transforms.BernsteinTransform(degrees=2),
+        transforms.RationalBernsteinTransform(),
     ],
 )
 def test_estimate_weight_acts_like_point_multiplicity(
@@ -290,6 +343,7 @@ def test_perspective_estimate_sample_matches_the_least_squares_solution() -> Non
         transforms.AffineTransform(),
         transforms.BernsteinTransform(degrees=2),
         transforms.PerspectiveTransform(),
+        transforms.RationalBernsteinTransform(),
     ],
 )
 def test_squared_residuals_match_transformed_points(
@@ -418,6 +472,7 @@ def test_fit_respects_model_constraints(
         transforms.AnisotropicSimilarityTransform(),
         transforms.PerspectiveTransform(),
         transforms.BernsteinTransform(),
+        transforms.RationalBernsteinTransform(),
     ],
 )
 def test_transform_points_maps_new_template_points(
@@ -469,6 +524,7 @@ def beyond_horizon(X: NDArray[np.float32]) -> NDArray[np.float32]:
         (transforms.PerspectiveTransform(), mirrored, False),
         (transforms.AnisotropicSimilarityTransform(), mirrored, False),
         (transforms.BernsteinTransform(degrees=2), folded, False),
+        (transforms.RationalBernsteinTransform(), folded, False),
         (transforms.PerspectiveTransform(), beyond_horizon, False),
     ],
 )

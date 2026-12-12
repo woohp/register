@@ -1,8 +1,8 @@
 # Registration experiments: simulated views and a rational warp
 
 Two separate questions: can we find enough correspondences under extreme tilt,
-and can we model both perspective and smooth deformation? Only the first has
-been tested on photographs. Don't change the default pipeline on this evidence.
+and can we model both perspective and smooth deformation? The second has only
+been tested on synthetic points and two page photographs. Don't change the default pipeline on this evidence.
 
 ## Simulated template views
 
@@ -88,11 +88,37 @@ With 50 uniform points (`default_rng(0)`, float64), the 100 × 20 system for
 identity had rank 18. `np.linalg.lstsq` returned `p=q≈-0.569`, giving zero depth
 inside the unit square despite exact correspondences.
 
-**First experiment:** initialize one joint model from the existing four-point
-homography RANSAC. Put its two affine numerators on the Bernstein control grid,
-copy its denominator, then jointly refine all coefficients on geometric residuals.
-Penalize departure of the numerators from affine maps, not genuine perspective.
-Require positive depth at all template corners and check for folds separately.
-Compare to a homography, plain Bernstein and the two-stage fit on held-out grids
-with known perspective plus bending, noise and outliers. Oxford's homographies
-alone cannot show that extra deformation is useful.
+### Joint fit prototype
+
+Use `RationalBernsteinTransform(degrees=2)` or `-m rational_bernstein -d 2`.
+RANSAC solves the cross-multiplied system in float64 with a conditioning ridge
+centered on identity, not zero. Scoring rejects nonpositive depth anywhere on
+`[0,1]²` (conservative for non-square images); the final fold test is sampled.
+`reg` penalizes departures from an affine numerator and the two depth slopes.
+IRLS takes one Gauss–Newton step per iteration on geometric residuals, keeping
+only improvements. No separate homography fit or second image resampling.
+
+Exploratory comparison: 120 uniform points, Gaussian noise σ=0.001 per axis,
+30 random outliers, uniform weights. Median of 10 seeds (0–9), each scored by
+mean Euclidean error on a held-out 25 × 25 unit grid at 1,200 px. B2 = ordinary
+quadratic Bernstein; H→B2 fits B2 on projected source points. R2 direct repeats
+the algebraic solve during IRLS; R2 uses geometric refinement.
+
+| Truth | H | B2 | H→B2 | R2 direct | R2 |
+|---|---:|---:|---:|---:|---:|
+| Identity | 0.34 | 0.51 | 0.51 | 1.69 | 0.51 |
+| Perspective | 0.35 | 3.86 | 0.51 | 0.72 | 0.54 |
+| Polynomial | 34.53 | 0.51 | 0.92 | 0.69 | 0.54 |
+| Rational | 33.44 | 4.75 | 2.77 | 0.65 | 0.54 |
+| Composition | 25.37 | 5.15 | 0.72 | 1.28 | 1.20 |
+
+Rational truth: `(X + (0.1,0.05) + 0.2*(y²,x²)) / (1 + 0.45x - 0.25y)`.
+Drop bending for H, or set depth to 1 for polynomial. Composition adds
+`0.16*(v²,u²)` to `(u,v)=H(X)`. Each model has an advantage on its own family.
+On page1/page2, R2 Dice was 0.442/0.449 vs B2 0.441/0.451. No clear win.
+
+A temporary orthonormal shifted Legendre numerator simplified the bending
+penalty (skip constant and first-order terms) but left identity rank deficient.
+Median condition number of the quadratic rational design improved from 471 to
+322 on 100 noiseless uniform point sets. R2 errors changed by <0.002 px across
+these five medians. Coefficient penalties differ by basis. No second API needed.

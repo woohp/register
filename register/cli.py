@@ -13,6 +13,7 @@ from register.transforms import (
     AnisotropicSimilarityTransform,
     BernsteinTransform,
     PerspectiveTransform,
+    RationalBernsteinTransform,
     RigidTransform,
     SimilarityTransform,
     Transform,
@@ -28,6 +29,7 @@ class Method(StrEnum):
     similarity = "similarity"
     anisotropic_similarity = "anisotropic_similarity"
     bernstein = "bernstein"
+    rational_bernstein = "rational_bernstein"
 
 
 TRANSFORMS: dict[Method, type[Transform]] = {
@@ -49,7 +51,10 @@ def main(
     degrees: Annotated[
         int,
         Option(
-            "--degrees", "-d", min=1, help="Polynomial degree for the bernstein method."
+            "--degrees",
+            "-d",
+            min=1,
+            help="Polynomial degree for either Bernstein method.",
         ),
     ] = 2,
     out_path: Annotated[str, Option("--out", "-o")] = "registered.png",
@@ -61,11 +66,13 @@ def main(
         ),
     ] = None,
 ) -> None:
-    transform = (
-        BernsteinTransform(degrees=degrees)
-        if method is Method.bernstein
-        else TRANSFORMS[method]()
-    )
+    transform: Transform
+    if method is Method.bernstein:
+        transform = BernsteinTransform(degrees=degrees)
+    elif method is Method.rational_bernstein:
+        transform = RationalBernsteinTransform(degrees=degrees)
+    else:
+        transform = TRANSFORMS[method]()
 
     image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
     template = cv2.imread(template_path, cv2.IMREAD_GRAYSCALE)

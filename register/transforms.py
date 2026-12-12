@@ -67,7 +67,7 @@ class Transform(ABC):
         `loss_` is the robust loss plus penalty, for callers to threshold.
         It is inf when every RANSAC hypothesis is degenerate, or when the fitted warp is
         not a valid page mapping over the bounding box of X: it folds, mirrors,
-        or (for perspective) places the horizon inside that box. The check is exact for
+        or places a horizon inside that box. The orientation check is exact for
         affine-family and perspective transforms; for Bernstein it samples a grid,
         so folds smaller than its spacing can slip through. `matrix_` is set regardless.
         """
@@ -187,7 +187,7 @@ class Transform(ABC):
             irls_weights = (
                 normalized_weights * self.sigma / (squared_residuals + self.sigma) ** 2
             )
-            new_T = self._estimate(A, Y, irls_weights)
+            new_T = self._refine(A, Y, irls_weights, T)
             new_squared_residuals = self._squared_residuals(A, new_T, Y)
             new_loss = self._loss(new_squared_residuals, weights, new_T).item()
 
@@ -200,6 +200,12 @@ class Transform(ABC):
                 break
 
         return T, loss
+
+    def _refine(
+        self, A: f32Array, Y: f32Array, weights: f32Array, T: f32Array
+    ) -> f32Array:
+        """One IRLS step. Nonlinear models may linearize around the current T."""
+        return self._estimate(A, Y, weights)
 
     def _loss(
         self, squared_residuals: f32Array, weights: f32Array, T: f32Array
@@ -524,9 +530,7 @@ class BernsteinTransform(_LinearTransform):
         return (self.degrees + 1) ** 2
 
     def _expand(self, X: f32Array) -> f32Array:
-        Bx = _bernstein_basis(X[..., 0], self.degrees)
-        By = _bernstein_basis(X[..., 1], self.degrees)
-        return (By[..., :, None] * Bx[..., None, :]).reshape(*X.shape[:-1], -1)
+        return _bernstein_design(X, self.degrees)
 
     def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
         return _regularized_lstsq(A, Y, weights, self.reg, self._projector())
@@ -540,24 +544,167 @@ class BernsteinTransform(_LinearTransform):
     def _projector(self) -> f32Array:
         # Bernstein bases reproduce linear maps: the identity's control points are the
         # uniform grid (i/d, j/d).
-        steps = np.linspace(0, 1, self.degrees + 1)
-        grid = np.stack(np.meshgrid(steps, steps), axis=-1).reshape(-1, 2)
+        grid = _bernstein_grid(self.degrees)
         return _non_similarity_projector(identity=grid, translation=np.ones(len(grid)))
 
     def warp(self, image: u8Array, template_shape: tuple[int, int]) -> u8Array:
+        return _remap(
+            image, _bernstein_maps(self.matrix_, self.degrees, template_shape)
+        )
+
+
+@dataclass(kw_only=True)
+class RationalBernsteinTransform(Transform):
+    """Bernstein numerator divided by an affine depth, fitted jointly.
+
+    `matrix_[:-1]` holds numerator control points; `matrix_[-1]` holds p,q
+    for depth 1 + px + qy. The numerator can reproduce any affine map, so
+    this includes homographies as well as polynomial warps (p = q = 0).
+
+    `reg` penalizes non-affine numerator terms and the two depth slopes.
+    Only positive depths over the normalized unit square are allowed, even
+    if the template occupies a smaller rectangle. Folds are checked on a grid.
+    """
+
+    degrees: int = 2
+    reg: float = 0.005
+
+    @property
+    def min_samples(self) -> int:
+        if self.degrees < 1:
+            raise ValueError("Bernstein degrees must be at least 1")
+        return (self.degrees + 1) ** 2 + 1
+
+    def _expand(self, X: f32Array) -> f32Array:
+        return np.concatenate([_bernstein_design(X, self.degrees), X], axis=-1)
+
+    def _projector(self) -> NDArray[np.float64]:
+        # Project off the affine numerator of an unbent homography.
+        grid = _bernstein_grid(self.degrees)
+        affine = np.column_stack([grid, np.ones(len(grid))])
+        return np.eye(len(grid)) - affine @ np.linalg.pinv(affine)
+
+    def _estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
+        return self._solve(A, Y, np.ones(Y.shape[:-1], dtype=np.float32), reg=0.0)
+
+    def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
+        return self._solve(A, Y, weights, reg=self.reg)
+
+    def _refine(
+        self, A: f32Array, Y: f32Array, weights: f32Array, T: f32Array
+    ) -> f32Array:
+        # Gauss-Newton for geometric residuals. With f = current predictions,
+        # w = current depths, the linearized equation for new C,d is
+        # B C - f (X d) = f + w (Y - f), with both sides divided by w.
+        depth = 1 + A[:, -2:] @ T[-1]
+        pred = self._apply(A, T)
+        return self._solve(
+            A,
+            pred + depth[:, None] * (Y - pred),
+            weights / depth**2,
+            reg=self.reg,
+            predicted=pred,
+        )
+
+    def _solve(
+        self,
+        A: f32Array,
+        target: f32Array,
+        weights: f32Array,
+        *,
+        reg: float,
+        predicted: f32Array | None = None,
+    ) -> f32Array:
+        # Cross-multiply B C / (1 + X d) = Y. Both output coordinates share
+        # the last two unknowns d, so stack their equations in point order.
+        if predicted is None:
+            predicted = target
+        B, X = A[..., :-2].astype(np.float64), A[..., -2:].astype(np.float64)
+        n = B.shape[-1]
+        rows = np.zeros((*X.shape, 2 * n + 2))
+        rows[..., 0, :-2:2] = rows[..., 1, 1:-2:2] = B
+        rows[..., -2:] = -predicted[..., None] * X[..., None, :]
+        design = rows.reshape(*A.shape[:-2], -1, 2 * n + 2)
+        AtW = design.swapaxes(-1, -2) * weights.repeat(2, axis=-1)[..., None, :]
+        lhs = AtW @ design
+
+        # Center the conditioning ridge on the identity. Minimizing the norm
+        # of the raw control points instead can give identity a spurious pole.
+        grid = _bernstein_grid(self.degrees)
+        lhs += _CONDITIONING_RIDGE * np.eye(2 * n + 2)
+        if reg:
+            lhs[..., :-2, :-2] += reg * np.kron(self._projector(), np.eye(2))
+            lhs[..., -2:, -2:] += reg * np.eye(2)
+        rhs = AtW @ target.reshape(*target.shape[:-2], -1, 1)
+        rhs[..., :-2, 0] += _CONDITIONING_RIDGE * grid.ravel()
+        sol = np.linalg.solve(lhs, rhs)
+        return sol.reshape(*A.shape[:-2], n + 1, 2).astype(np.float32)
+
+    def _penalty(self, T: f32Array) -> f32Array:
+        bend = self._projector() @ T[..., :-1, :]
+        depth = T[..., -1, :]
+        penalty = self.reg * ((bend**2).sum(axis=(-2, -1)) + (depth**2).sum(axis=-1))
+        # Minimum of the affine depth over [0,1]². Reject poles during scoring,
+        # before a bad candidate can displace a valid one.
+        return np.where(
+            1 + np.minimum(depth, 0).sum(axis=-1) > 0, penalty, np.inf
+        ).astype(np.float32)
+
+    @staticmethod
+    def _apply(A: f32Array, T: f32Array) -> f32Array:
+        depth = 1 + A[..., -2:] @ T[..., -1, :, None]
+        return (A[..., :-2] @ T[..., :-1, :]) / depth
+
+    @staticmethod
+    def _squared_residuals(A: f32Array, T: f32Array, Y: f32Array) -> f32Array:
+        # Pack the x, y and depth coefficients for a single product over all samples.
+        coeff = np.zeros((*T.shape[:-2], A.shape[-1], 3), dtype=np.float32)
+        coeff[..., :-2, :2] = T[..., :-1, :]
+        coeff[..., -2:, 2] = T[..., -1, :]
+        x, y, z = np.einsum("nj,...jc->c...n", A, coeff, optimize=True)
+        w = 1 + z
+        w = np.where(w == 0, np.finfo(w.dtype).eps, w)
+        return cast(f32Array, (x / w - Y[:, 0]) ** 2 + (y / w - Y[:, 1]) ** 2)
+
+    def warp(self, image: u8Array, template_shape: tuple[int, int]) -> u8Array:
+        maps = _bernstein_maps(self.matrix_[:-1], self.degrees, template_shape)
+        p, q = self.matrix_[-1] / max(template_shape)
         height, width = template_shape
-        template_max_size = np.float32(max(template_shape))
-        By = _bernstein_basis(
-            np.arange(height, dtype=np.float32) / template_max_size, self.degrees
+        depth = (
+            1
+            + p * np.arange(width, dtype=np.float32)
+            + q * np.arange(height, dtype=np.float32)[:, None]
         )
-        Bx = _bernstein_basis(
-            np.arange(width, dtype=np.float32) / template_max_size, self.degrees
-        )
-        # The basis is a tensor product (rows of T ordered y-major), so each coordinate
-        # map is By @ T_c @ Bx.T.
-        n = self.degrees + 1
-        T = self.matrix_.reshape(n, n, 2).transpose(2, 0, 1)
-        return _remap(image, By @ T @ Bx.T)
+        return _remap(image, maps / depth)
+
+
+def _bernstein_grid(degrees: int) -> NDArray[np.float64]:
+    steps = np.linspace(0, 1, degrees + 1)
+    return np.stack(np.meshgrid(steps, steps), axis=-1).reshape(-1, 2)
+
+
+def _bernstein_design(X: f32Array, degrees: int) -> f32Array:
+    Bx = _bernstein_basis(X[..., 0], degrees)
+    By = _bernstein_basis(X[..., 1], degrees)
+    return (By[..., :, None] * Bx[..., None, :]).reshape(*X.shape[:-1], -1)
+
+
+def _bernstein_maps(
+    controls: f32Array, degrees: int, template_shape: tuple[int, int]
+) -> f32Array:
+    height, width = template_shape
+    template_max_size = np.float32(max(template_shape))
+    By = _bernstein_basis(
+        np.arange(height, dtype=np.float32) / template_max_size, degrees
+    )
+    Bx = _bernstein_basis(
+        np.arange(width, dtype=np.float32) / template_max_size, degrees
+    )
+    # The basis is a tensor product (rows of T ordered y-major), so each coordinate
+    # map is By @ T_c @ Bx.T.
+    n = degrees + 1
+    T = controls.reshape(n, n, 2).transpose(2, 0, 1)
+    return cast(f32Array, By @ T @ Bx.T)
 
 
 def _bernstein_basis(t: f32Array, degrees: int) -> f32Array:

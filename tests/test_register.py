@@ -13,6 +13,7 @@ from register.transforms import (
     AnisotropicSimilarityTransform,
     BernsteinTransform,
     PerspectiveTransform,
+    RationalBernsteinTransform,
     RigidTransform,
     SimilarityTransform,
     Transform,
@@ -56,6 +57,7 @@ def test_keypoint_cap_keeps_every_scale() -> None:
         (SimilarityTransform(), 1.5),
         (AnisotropicSimilarityTransform(), 1.5),
         (BernsteinTransform(degrees=2), 6.0),
+        (RationalBernsteinTransform(), 6.0),
     ],
 )
 def test_register_image1_transforms(
@@ -70,7 +72,7 @@ def test_register_image1_transforms(
     method_name = type(transform).__name__.replace("Transform", "").lower()
     Image.fromarray(registered_image).save(f"registered_{method_name}.png")
 
-    # Only perspective and Bernstein can model this page's perspective distortion.
+    # Perspective and both Bernstein models can capture perspective distortion.
     # Their overlap should beat even a good affine fit (~5x unregistered).
     assert ink_dice(registered_image, template) > min_improvement * ink_dice(
         image, template
