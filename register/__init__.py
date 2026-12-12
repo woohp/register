@@ -54,20 +54,11 @@ def register_image[T: Transform](image: u8Array, template: u8Array, transform: T
     """
     image_features = detect_features(image)
     reference = detect_features(template)
-    _check_enough("keypoints in the image", len(image_features.points), transform)
-    _check_enough("keypoints in the template", len(reference.points), transform)
+    transform._check_enough("keypoints in the image", len(image_features.points))
+    transform._check_enough("keypoints in the template", len(reference.points))
 
     matches = match_features(image_features, reference)
-    _check_enough("matches", len(matches.image_points), transform)
     return transform.fit(matches.template_points, matches.image_points, matches.weights)
-
-
-def _check_enough(what: str, count: int, transform: Transform) -> None:
-    if count < transform.min_samples:
-        raise ValueError(
-            f"Found {count} {what}, but {type(transform).__name__} needs at least "
-            f"{transform.min_samples}"
-        )
 
 
 def resize_and_blur(image: u8Array) -> u8Array:
@@ -144,7 +135,14 @@ def _strongest_per_scale(
 
 
 def match_features(image: Features, template: Features) -> Matches:
-    """Match binary descriptors in both directions, returning the best matches first."""
+    """Match binary descriptors in both directions, best matches first.
+
+    Both margins need a runner-up. Fewer than two descriptors on either side
+    yields no matches.
+    """
+    if min(len(image.descriptors), len(template.descriptors)) < 2:
+        return _no_matches()
+
     # Each keypoint's two nearest neighbors on the other side, closest first.
     image_top2_distances, image_top2 = _hamming_top2(
         image.descriptors, template.descriptors
@@ -185,6 +183,13 @@ def match_features(image: Features, template: Features) -> Matches:
 
     return Matches(
         image_points=image_points, template_points=template_points, weights=weights
+    )
+
+
+def _no_matches() -> Matches:
+    empty = np.empty((0, 2), dtype=np.float32)
+    return Matches(
+        image_points=empty, template_points=empty, weights=np.empty(0, dtype=np.float32)
     )
 
 

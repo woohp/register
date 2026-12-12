@@ -137,3 +137,17 @@ def test_match_features_keeps_only_mutual_nearest_neighbors() -> None:
         for i, t in [(0, 0), (2, 1), (3, 2)]
     }
     assert matches == expected
+
+
+@pytest.mark.parametrize("n", [0, 1])
+def test_matching_requires_a_runner_up_on_both_sides(n: int) -> None:
+    points = np.eye(2, dtype=np.float32)
+    descriptors = np.zeros((2, 32), dtype=np.uint8)
+    descriptors[1] = 255
+    full = register.Features(points=points, descriptors=descriptors)
+    few = register.Features(points=points[:n], descriptors=descriptors[:n])
+
+    for image, template in [(few, full), (full, few)]:
+        matches = register.match_features(image, template)
+        assert matches.image_points.shape == matches.template_points.shape == (0, 2)
+        assert matches.weights.shape == (0,)

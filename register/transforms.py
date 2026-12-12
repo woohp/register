@@ -59,6 +59,7 @@ class Transform(ABC):
     def fit(self, X: f32Array, Y: f32Array, weights: f32Array) -> Self:
         """Fit the transform from points X to Y with per-point weights.
 
+        Fewer than `min_samples` correspondences raise `ValueError`.
         Correspondences must be sorted by decreasing match quality: RANSAC draws its
         early hypotheses from a growing prefix of the points (PROSAC-style),
         so unsorted input silently degrades the fit.
@@ -70,6 +71,7 @@ class Transform(ABC):
         affine-family and perspective transforms; for Bernstein it samples a grid,
         so folds smaller than its spacing can slip through. `matrix_` is set regardless.
         """
+        self._check_enough("matches", len(X))
         A = self._expand(X)
         T, loss = self._ransac(A, Y, weights)
 
@@ -81,6 +83,13 @@ class Transform(ABC):
         self.matrix_ = T
         self.loss_ = loss
         return self
+
+    def _check_enough(self, what: str, count: int) -> None:
+        if count < self.min_samples:
+            raise ValueError(
+                f"Found {count} {what}, but {type(self).__name__} needs at least "
+                f"{self.min_samples}"
+            )
 
     @abstractmethod
     def _expand(self, X: f32Array) -> f32Array:

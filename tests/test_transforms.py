@@ -648,3 +648,11 @@ def test_orientation_check_catches_a_horizon_at_the_bounding_box_edge() -> None:
     perspective = transforms.PerspectiveTransform()
     assert not perspective._preserves_orientation(X, H.T)
     assert perspective._preserves_orientation(X + 0.5, H.T)
+
+
+def test_fit_rejects_too_few_correspondences() -> None:
+    points = np.array([[0, 0], [1, 0], [0, 1]], dtype=np.float32)
+    with pytest.raises(
+        ValueError, match="Found 3 matches, but PerspectiveTransform needs at least 4"
+    ):
+        transforms.PerspectiveTransform().fit(points, points, uniform_weights(points))
