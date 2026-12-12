@@ -85,24 +85,26 @@ def aspect_aware_resize(image: u8Array, max_size: float) -> u8Array:
 
 
 def detect_features(image: u8Array) -> Features:
-    """Detect keypoints on a downscaled copy of `image`.
-
-    Coordinates are normalized by the image's longest side.
-    """
-    max_size = max(image.shape[:2])
-    small_image = resize_and_blur(image)
-
+    """Detect features with points normalized by the image's longest side."""
     detector = cv2.xfeatures2d.BRISK.create(octaves=5)
     # 5.0 is OpenCV's documented TEBLID sampling scale for BRISK keypoints.
-    processor = cv2.xfeatures2d.TEBLID.create(5.0, cv2.xfeatures2d.TEBLID_SIZE_512_BITS)
+    extractor = cv2.xfeatures2d.TEBLID.create(5.0, cv2.xfeatures2d.TEBLID_SIZE_512_BITS)
 
+    return _detect_features(image, detector, extractor)
+
+
+def _detect_features(
+    image: u8Array, detector: cv2.Feature2D, extractor: cv2.Feature2D
+) -> Features:
+    max_size = max(image.shape[:2])
+    small_image = resize_and_blur(image)
     keypoints: Sequence[cv2.KeyPoint] = _strongest_per_scale(
         detector.detect(small_image, None), MAX_KEYPOINTS
     )
-    keypoints, descriptors = processor.compute(small_image, keypoints)
+    keypoints, descriptors = extractor.compute(small_image, keypoints)
 
     if not keypoints:  # descriptors is None rather than an empty array in this case
-        no_descriptors = np.empty((0, DESCRIPTOR_BITS // 8), dtype=np.uint8)
+        no_descriptors = np.empty((0, extractor.descriptorSize()), dtype=np.uint8)
         return Features(
             points=np.empty((0, 2), dtype=np.float32), descriptors=no_descriptors
         )
