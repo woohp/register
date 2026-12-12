@@ -24,7 +24,7 @@ f32Array = NDArray[np.float32]
 u8Array = NDArray[np.uint8]
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, frozen=True)
 class Features:
     """Normalized (x, y) points and their binary descriptors, one row per point."""
 
@@ -32,7 +32,7 @@ class Features:
     descriptors: u8Array
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, frozen=True)
 class Matches:
     """Corresponding normalized points and weights, best matches first.
 
