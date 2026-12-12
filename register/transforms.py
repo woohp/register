@@ -359,7 +359,6 @@ def _centered_fit(
     return np.concatenate([t, M], axis=-2)
 
 
-@dataclass(kw_only=True)
 class RigidTransform(_AffineFamily):
     """3-DOF rigid transform: translation and rotation only (no scale)."""
 
@@ -367,7 +366,6 @@ class RigidTransform(_AffineFamily):
         return _centered_fit(A, Y, weights, _estimate_rigid_matrix)
 
 
-@dataclass(kw_only=True)
 class SimilarityTransform(_AffineFamily):
     """4-DOF similarity transform: translation, rotation, uniform scale."""
 
@@ -375,7 +373,6 @@ class SimilarityTransform(_AffineFamily):
         return _centered_fit(A, Y, weights, _similarity_matrix)
 
 
-@dataclass(kw_only=True)
 class AnisotropicSimilarityTransform(_AffineFamily):
     """5-DOF transform: translation, rotation, and two independent axis scales.
 
