@@ -117,8 +117,13 @@ Drop bending for H, or set depth to 1 for polynomial. Composition adds
 `0.16*(v²,u²)` to `(u,v)=H(X)`. Each model has an advantage on its own family.
 On page1/page2, R2 Dice was 0.442/0.449 vs B2 0.441/0.451. No clear win.
 
-A temporary orthonormal shifted Legendre numerator simplified the bending
-penalty (skip constant and first-order terms) but left identity rank deficient.
+### Legendre comparison
+
+Use `RationalLegendreTransform(degrees=2)` or `-m rational_legendre -d 2`
+for the same solver with an orthonormal shifted Legendre numerator. The bending
+penalty skips the constant and first-order terms. Identity remains rank deficient.
 Median condition number of the quadratic rational design improved from 471 to
 322 on 100 noiseless uniform point sets. R2 errors changed by <0.002 px across
-these five medians. Coefficient penalties differ by basis. No second API needed.
+these five medians. Coefficient penalties differ by basis: the same `reg` does
+not impose the same penalty on a given warp. Legendre coefficients are not
+Bernstein control points; do not exchange `matrix_` between the two models.

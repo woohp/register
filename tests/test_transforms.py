@@ -219,7 +219,13 @@ def test_estimate_quadratic_bernstein_transform() -> None:
 @pytest.mark.parametrize(
     ("bend", "tilt"), [(0.0, 0.0), (0.0, 0.45), (0.2, 0.0), (0.2, 0.45)]
 )
-def test_rational_bernstein_recovers_held_out_points(bend: float, tilt: float) -> None:
+@pytest.mark.parametrize(
+    "model_type",
+    [transforms.RationalBernsteinTransform, transforms.RationalLegendreTransform],
+)
+def test_rational_transform_recovers_held_out_points(
+    model_type: type[transforms.Transform], bend: float, tilt: float
+) -> None:
     # Identity, homography, polynomial and a warp that needs both terms.
     def warp(X: NDArray[np.float32]) -> NDArray[np.float32]:
         return (
@@ -230,18 +236,25 @@ def test_rational_bernstein_recovers_held_out_points(bend: float, tilt: float) -
     X = rng.random((120, 2), dtype=np.float32)
     Y = warp(X) + rng.normal(0, 0.001, X.shape).astype(np.float32)
     Y[rng.choice(len(X), 30, replace=False)] = rng.random((30, 2))
-    model = transforms.RationalBernsteinTransform().fit(X, Y, uniform_weights(Y))
+    model = model_type().fit(X, Y, uniform_weights(Y))
     assert math.isfinite(model.loss_)
     points = rng.random((200, 2), dtype=np.float32)
     error = np.linalg.norm(model.transform_points(points) - warp(points), axis=1)
     assert error.mean() < 0.001
 
 
-def test_rational_bernstein_identity_has_constant_depth() -> None:
+@pytest.mark.parametrize(
+    "model",
+    [
+        transforms.RationalBernsteinTransform(reg=0),
+        transforms.RationalLegendreTransform(reg=0),
+    ],
+)
+def test_rational_identity_has_constant_depth(model: transforms.Transform) -> None:
     # Many denominators reproduce identity exactly. Even without a distortion
     # penalty, the conditioning ridge should prefer the one with no slope.
     X = np.random.default_rng(0).random((50, 2), dtype=np.float32)
-    model = transforms.RationalBernsteinTransform(reg=0).fit(X, X, uniform_weights(X))
+    model.fit(X, X, uniform_weights(X))
     assert math.isfinite(model.loss_)
     np.testing.assert_allclose(model.matrix_[-1], 0, atol=1e-4)
 
@@ -277,6 +290,7 @@ def test_rational_bernstein_warp_matches_point_mapping() -> None:
         transforms.AnisotropicSimilarityTransform(),
         transforms.BernsteinTransform(degrees=2),
         transforms.RationalBernsteinTransform(),
+        transforms.RationalLegendreTransform(),
     ],
 )
 def test_estimate_weight_acts_like_point_multiplicity(
@@ -344,6 +358,7 @@ def test_perspective_estimate_sample_matches_the_least_squares_solution() -> Non
         transforms.BernsteinTransform(degrees=2),
         transforms.PerspectiveTransform(),
         transforms.RationalBernsteinTransform(),
+        transforms.RationalLegendreTransform(),
     ],
 )
 def test_squared_residuals_match_transformed_points(
@@ -357,6 +372,10 @@ def test_squared_residuals_match_transformed_points(
     A = transform._expand(X)
     samples = rng.choice(len(X), (5, transform.min_samples))
     Ts = transform._estimate_sample(A[samples], Y[samples])
+    # A pole inside the template magnifies float32 rounding near the horizon.
+    # Such hypotheses receive infinite loss regardless of the residuals.
+    Ts = Ts[np.isfinite(transform._penalty(Ts))]
+    assert len(Ts) >= 2
 
     for T in [Ts, Ts[0]]:
         expected = ((transform._apply(A, T) - Y) ** 2).sum(-1)
@@ -473,6 +492,7 @@ def test_fit_respects_model_constraints(
         transforms.PerspectiveTransform(),
         transforms.BernsteinTransform(),
         transforms.RationalBernsteinTransform(),
+        transforms.RationalLegendreTransform(),
     ],
 )
 def test_transform_points_maps_new_template_points(

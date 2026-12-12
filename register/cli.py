@@ -14,6 +14,7 @@ from register.transforms import (
     BernsteinTransform,
     PerspectiveTransform,
     RationalBernsteinTransform,
+    RationalLegendreTransform,
     RigidTransform,
     SimilarityTransform,
     Transform,
@@ -30,6 +31,7 @@ class Method(StrEnum):
     anisotropic_similarity = "anisotropic_similarity"
     bernstein = "bernstein"
     rational_bernstein = "rational_bernstein"
+    rational_legendre = "rational_legendre"
 
 
 TRANSFORMS: dict[Method, type[Transform]] = {
@@ -54,7 +56,7 @@ def main(
             "--degrees",
             "-d",
             min=1,
-            help="Polynomial degree for either Bernstein method.",
+            help="Degree for the polynomial and rational methods.",
         ),
     ] = 2,
     out_path: Annotated[str, Option("--out", "-o")] = "registered.png",
@@ -71,6 +73,8 @@ def main(
         transform = BernsteinTransform(degrees=degrees)
     elif method is Method.rational_bernstein:
         transform = RationalBernsteinTransform(degrees=degrees)
+    elif method is Method.rational_legendre:
+        transform = RationalLegendreTransform(degrees=degrees)
     else:
         transform = TRANSFORMS[method]()
 

@@ -530,7 +530,7 @@ class BernsteinTransform(_LinearTransform):
         return (self.degrees + 1) ** 2
 
     def _expand(self, X: f32Array) -> f32Array:
-        return _bernstein_design(X, self.degrees)
+        return _tensor_design(X, self.degrees, _bernstein_basis)
 
     def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
         return _regularized_lstsq(A, Y, weights, self.reg, self._projector())
@@ -549,21 +549,18 @@ class BernsteinTransform(_LinearTransform):
 
     def warp(self, image: u8Array, template_shape: tuple[int, int]) -> u8Array:
         return _remap(
-            image, _bernstein_maps(self.matrix_, self.degrees, template_shape)
+            image,
+            _tensor_maps(self.matrix_, self.degrees, template_shape, _bernstein_basis),
         )
 
 
 @dataclass(kw_only=True)
-class RationalBernsteinTransform(Transform):
-    """Bernstein numerator divided by an affine depth, fitted jointly.
+class _RationalPolynomialTransform(Transform):
+    """Tensor-product polynomial numerator divided by an affine depth.
 
-    `matrix_[:-1]` holds numerator control points; `matrix_[-1]` holds p,q
-    for depth 1 + px + qy. The numerator can reproduce any affine map, so
-    this includes homographies as well as polynomial warps (p = q = 0).
-
-    `reg` penalizes non-affine numerator terms and the two depth slopes.
-    Only positive depths over the normalized unit square are allowed, even
-    if the template occupies a smaller rectangle. Folds are checked on a grid.
+    `matrix_[:-1]` holds numerator coefficients in y-major order; the final
+    row holds p,q for depth 1 + px + qy. `reg` penalizes non-affine terms
+    and the two depth slopes. Depth must be positive over the unit square.
     """
 
     degrees: int = 2
@@ -572,17 +569,23 @@ class RationalBernsteinTransform(Transform):
     @property
     def min_samples(self) -> int:
         if self.degrees < 1:
-            raise ValueError("Bernstein degrees must be at least 1")
+            raise ValueError("Polynomial degrees must be at least 1")
         return (self.degrees + 1) ** 2 + 1
 
-    def _expand(self, X: f32Array) -> f32Array:
-        return np.concatenate([_bernstein_design(X, self.degrees), X], axis=-1)
+    @staticmethod
+    @abstractmethod
+    def _basis(t: f32Array, degrees: int) -> f32Array: ...
 
-    def _projector(self) -> NDArray[np.float64]:
-        # Project off the affine numerator of an unbent homography.
-        grid = _bernstein_grid(self.degrees)
-        affine = np.column_stack([grid, np.ones(len(grid))])
-        return np.eye(len(grid)) - affine @ np.linalg.pinv(affine)
+    @abstractmethod
+    def _identity(self) -> NDArray[np.float64]: ...
+
+    @abstractmethod
+    def _projector(self) -> NDArray[np.float64]: ...
+
+    def _expand(self, X: f32Array) -> f32Array:
+        return np.concatenate(
+            [_tensor_design(X, self.degrees, self._basis), X], axis=-1
+        )
 
     def _estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
         return self._solve(A, Y, np.ones(Y.shape[:-1], dtype=np.float32), reg=0.0)
@@ -630,13 +633,12 @@ class RationalBernsteinTransform(Transform):
 
         # Center the conditioning ridge on the identity. Minimizing the norm
         # of the raw control points instead can give identity a spurious pole.
-        grid = _bernstein_grid(self.degrees)
         lhs += _CONDITIONING_RIDGE * np.eye(2 * n + 2)
         if reg:
             lhs[..., :-2, :-2] += reg * np.kron(self._projector(), np.eye(2))
             lhs[..., -2:, -2:] += reg * np.eye(2)
         rhs = AtW @ target.reshape(*target.shape[:-2], -1, 1)
-        rhs[..., :-2, 0] += _CONDITIONING_RIDGE * grid.ravel()
+        rhs[..., :-2, 0] += _CONDITIONING_RIDGE * self._identity().ravel()
         sol = np.linalg.solve(lhs, rhs)
         return sol.reshape(*A.shape[:-2], n + 1, 2).astype(np.float32)
 
@@ -667,7 +669,9 @@ class RationalBernsteinTransform(Transform):
         return cast(f32Array, (x / w - Y[:, 0]) ** 2 + (y / w - Y[:, 1]) ** 2)
 
     def warp(self, image: u8Array, template_shape: tuple[int, int]) -> u8Array:
-        maps = _bernstein_maps(self.matrix_[:-1], self.degrees, template_shape)
+        maps = _tensor_maps(
+            self.matrix_[:-1], self.degrees, template_shape, self._basis
+        )
         p, q = self.matrix_[-1] / max(template_shape)
         height, width = template_shape
         depth = (
@@ -683,27 +687,28 @@ def _bernstein_grid(degrees: int) -> NDArray[np.float64]:
     return np.stack(np.meshgrid(steps, steps), axis=-1).reshape(-1, 2)
 
 
-def _bernstein_design(X: f32Array, degrees: int) -> f32Array:
-    Bx = _bernstein_basis(X[..., 0], degrees)
-    By = _bernstein_basis(X[..., 1], degrees)
+def _tensor_design(
+    X: f32Array, degrees: int, basis: Callable[[f32Array, int], f32Array]
+) -> f32Array:
+    Bx = basis(X[..., 0], degrees)
+    By = basis(X[..., 1], degrees)
     return (By[..., :, None] * Bx[..., None, :]).reshape(*X.shape[:-1], -1)
 
 
-def _bernstein_maps(
-    controls: f32Array, degrees: int, template_shape: tuple[int, int]
+def _tensor_maps(
+    coefficients: f32Array,
+    degrees: int,
+    template_shape: tuple[int, int],
+    basis: Callable[[f32Array, int], f32Array],
 ) -> f32Array:
     height, width = template_shape
     template_max_size = np.float32(max(template_shape))
-    By = _bernstein_basis(
-        np.arange(height, dtype=np.float32) / template_max_size, degrees
-    )
-    Bx = _bernstein_basis(
-        np.arange(width, dtype=np.float32) / template_max_size, degrees
-    )
+    By = basis(np.arange(height, dtype=np.float32) / template_max_size, degrees)
+    Bx = basis(np.arange(width, dtype=np.float32) / template_max_size, degrees)
     # The basis is a tensor product (rows of T ordered y-major), so each coordinate
     # map is By @ T_c @ Bx.T.
     n = degrees + 1
-    T = controls.reshape(n, n, 2).transpose(2, 0, 1)
+    T = coefficients.reshape(n, n, 2).transpose(2, 0, 1)
     return cast(f32Array, By @ T @ Bx.T)
 
 
@@ -713,6 +718,45 @@ def _bernstein_basis(t: f32Array, degrees: int) -> f32Array:
     binomials = np.array([math.comb(degrees, i) for i in k], dtype=np.float32)
     t = t[..., None]
     return (binomials * t**k * (1 - t) ** (degrees - k)).astype(np.float32)
+
+
+class RationalBernsteinTransform(_RationalPolynomialTransform):
+    """Bernstein control points divided by a jointly fitted affine depth."""
+
+    _basis = staticmethod(_bernstein_basis)
+
+    def _identity(self) -> NDArray[np.float64]:
+        return _bernstein_grid(self.degrees)
+
+    def _projector(self) -> NDArray[np.float64]:
+        grid = self._identity()
+        affine = np.column_stack([grid, np.ones(len(grid))])
+        return np.eye(len(grid)) - affine @ np.linalg.pinv(affine)
+
+
+class RationalLegendreTransform(_RationalPolynomialTransform):
+    """Orthonormal shifted Legendre numerator with jointly fitted affine depth."""
+
+    @staticmethod
+    def _basis(t: f32Array, degrees: int) -> f32Array:
+        # sqrt(2k+1) gives P_k(2t-1) unit L2 norm on [0, 1].
+        values = np.polynomial.legendre.legvander(2 * t - 1, degrees)
+        return (values * np.sqrt(2 * np.arange(degrees + 1) + 1)).astype(np.float32)
+
+    def _identity(self) -> NDArray[np.float64]:
+        # t = 1/2 + P₁(t)/(2√3) in this basis. Rows 1 and n are x and y.
+        n = self.degrees + 1
+        coefficients = np.zeros((n * n, 2))
+        coefficients[0] = 0.5
+        coefficients[1, 0] = coefficients[n, 1] = 0.5 / math.sqrt(3)
+        return coefficients
+
+    def _projector(self) -> NDArray[np.float64]:
+        # Only the constant and the two first-order terms are affine.
+        n = self.degrees + 1
+        mask = np.ones(n * n)
+        mask[[0, 1, n]] = 0
+        return np.diag(mask)
 
 
 def _remap(image: u8Array, maps: NDArray[np.floating]) -> u8Array:
