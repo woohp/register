@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import random
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Self, cast
 
@@ -20,19 +21,20 @@ u8Array = NDArray[np.uint8]
 _CONDITIONING_RIDGE = 1e-6
 
 
-@dataclass
+@dataclass(kw_only=True)
 class Transform(ABC):
     """Base class for geometric transforms with RANSAC + IRLS fitting.
 
-    `reg` weights `penalty`, which measures distortion beyond a similarity (shear,
-    stretch, bending). Rotation, uniform scale and translation are never penalized.
+    Coordinates are (x, y) pixel centers divided by each image's longest side.
+    `sigma` is the squared distance at which the robust loss reaches 0.5.
+    Where supported, `reg` penalizes distortion beyond a similarity, never
+    translation, rotation or uniform scale.
 
     Follows scikit-learn conventions: the constructor only stores settings,
     and `fit` returns self and sets the learned attributes `matrix_` (transform
     parameters) and `loss_`, which do not exist before fitting.
     """
 
-    reg: float = 0.005
     sigma: float = 0.00003
     n_iters_ransac: int = 4_000
     n_iters_irls: int = 50
@@ -45,47 +47,9 @@ class Transform(ABC):
         """Minimum number of points needed to estimate the transform."""
         ...
 
-    @abstractmethod
-    def expand(self, X: f32Array, Y: f32Array) -> f32Array:
-        """Build design matrix A from source points X."""
-        ...
-
-    @abstractmethod
-    def estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
-        """Estimate transform parameters by weighted least squares.
-
-        A is the design matrix and Y the target points. `weights` has shape Y.shape[:-1]
-        and scales each point's squared residual.
-        """
-        ...
-
-    def estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
-        """Estimate RANSAC hypotheses from (batched) minimal samples.
-
-        Their penalty is applied when scoring them.
-        """
-        return self.estimate(A, Y, np.ones(Y.shape[:-1], dtype=np.float32))
-
-    @staticmethod
-    @abstractmethod
-    def transform_points(A: f32Array, T: f32Array) -> f32Array:
-        """Apply transform T to points in design matrix A."""
-        ...
-
-    @staticmethod
-    @abstractmethod
-    def squared_residuals(A: f32Array, T: f32Array, Y: f32Array) -> f32Array:
-        """Squared residual of each point of A, transformed by T, against its target Y.
-
-        Equals ((transform_points(A, T) - Y) ** 2).sum(-1) for an unbatched A, computed
-        with one matrix product so RANSAC can score thousands of hypotheses quickly.
-        """
-        ...
-
-    @abstractmethod
-    def penalty(self, T: f32Array) -> f32Array:
-        """Regularization penalty for transform parameters T."""
-        ...
+    def transform_points(self, X: f32Array) -> f32Array:
+        """Map normalized template points (..., N, 2) to normalized image points."""
+        return self._apply(self._expand(X), self.matrix_)
 
     @abstractmethod
     def warp(self, image: u8Array, template_shape: tuple[int, int]) -> u8Array:
@@ -106,7 +70,7 @@ class Transform(ABC):
         affine-family and perspective transforms; for Bernstein it samples a grid,
         so folds smaller than its spacing can slip through. `matrix_` is set regardless.
         """
-        A = self.expand(X, Y)
+        A = self._expand(X)
         T, loss = self._ransac(A, Y, weights)
 
         if math.isfinite(loss):  # otherwise every hypothesis was degenerate
@@ -117,6 +81,47 @@ class Transform(ABC):
         self.matrix_ = T
         self.loss_ = loss
         return self
+
+    @abstractmethod
+    def _expand(self, X: f32Array) -> f32Array:
+        """Build design matrix A from source points X."""
+        ...
+
+    @abstractmethod
+    def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
+        """Estimate transform parameters by weighted least squares.
+
+        A is the design matrix and Y the target points. `weights` has shape Y.shape[:-1]
+        and scales each point's squared residual.
+        """
+        ...
+
+    def _estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
+        """Estimate RANSAC hypotheses from (batched) minimal samples.
+
+        Their penalty is applied when scoring them.
+        """
+        return self._estimate(A, Y, np.ones(Y.shape[:-1], dtype=np.float32))
+
+    @staticmethod
+    @abstractmethod
+    def _apply(A: f32Array, T: f32Array) -> f32Array:
+        """Apply transform T to points in design matrix A."""
+        ...
+
+    @staticmethod
+    @abstractmethod
+    def _squared_residuals(A: f32Array, T: f32Array, Y: f32Array) -> f32Array:
+        """Squared residual of each point of A, transformed by T, against its target Y.
+
+        Equals ((_apply(A, T) - Y) ** 2).sum(-1) for an unbatched A, computed
+        with one matrix product so RANSAC can score thousands of hypotheses quickly.
+        """
+        ...
+
+    def _penalty(self, T: f32Array) -> f32Array:
+        """Contribution to the loss, including the model's regularization weight."""
+        return np.zeros(T.shape[:-2], dtype=T.dtype)
 
     def _preserves_orientation(self, X: f32Array, T: f32Array) -> bool:
         """Whether the warp's Jacobian determinant is positive over X's bounding box.
@@ -134,7 +139,7 @@ class Transform(ABC):
         grid = unit_grid * np.ptp(X, axis=0) + X.min(axis=0)
         h = np.float32(1e-3)
         points = np.concatenate([grid, grid + [h, 0], grid + [0, h]]).astype(np.float32)
-        mapped = self.transform_points(self.expand(points, points), T)
+        mapped = self._apply(self._expand(points), T)
         origin, dx, dy = np.split(mapped, 3)
         dx, dy = dx - origin, dy - origin
         return bool(np.all(dx[:, 0] * dy[:, 1] - dx[:, 1] * dy[:, 0] > 0))
@@ -149,9 +154,9 @@ class Transform(ABC):
             Y.shape[0], self.min_samples, self.n_iters_ransac, random.Random(4321)
         )
 
-        Ts = self.estimate_sample(A[samples], Y[samples])
+        Ts = self._estimate_sample(A[samples], Y[samples])
 
-        squared_residuals = self.squared_residuals(A, Ts, Y)
+        squared_residuals = self._squared_residuals(A, Ts, Y)
         losses = self._loss(squared_residuals, weights, Ts)
         # Degenerate samples (e.g. collinear points for a homography) can give
         # non-finite hypotheses, and argmin would pick a NaN.
@@ -164,7 +169,7 @@ class Transform(ABC):
         self, A: f32Array, Y: f32Array, weights: f32Array, T: f32Array, loss: float
     ) -> tuple[f32Array, float]:
         normalized_weights = weights / weights.sum()
-        squared_residuals = self.squared_residuals(A, T, Y)
+        squared_residuals = self._squared_residuals(A, T, Y)
 
         for _ in range(self.n_iters_irls):
             # Weighting each squared residual by the derivative of the Geman-McClure
@@ -173,8 +178,8 @@ class Transform(ABC):
             irls_weights = (
                 normalized_weights * self.sigma / (squared_residuals + self.sigma) ** 2
             )
-            new_T = self.estimate(A, Y, irls_weights)
-            new_squared_residuals = self.squared_residuals(A, new_T, Y)
+            new_T = self._estimate(A, Y, irls_weights)
+            new_squared_residuals = self._squared_residuals(A, new_T, Y)
             new_loss = self._loss(new_squared_residuals, weights, new_T).item()
 
             if not new_loss < loss:  # also rejects a non-finite step
@@ -193,59 +198,18 @@ class Transform(ABC):
         objective = np.average(
             self._geman_mcclure_loss(squared_residuals), axis=-1, weights=weights
         )
-        return objective + self.reg * self.penalty(T)
+        return objective + self._penalty(T)
 
 
-@dataclass
 class _LinearTransform(Transform):
-    """Internal base for transforms that are linear in their parameters (Y = A @ T).
-
-    The penalty is the squared distance of T from the subspace of similarity transforms.
-    It is quadratic, so `estimate` minimizes weighted squared error + reg * penalty in
-    closed form, matching `_loss`.
-    """
-
-    @abstractmethod
-    def similarity_basis(self) -> f32Array:
-        """Parameters of the x/y translations, the identity, and the 90° rotation.
-
-        Shape (4, *T.shape).
-        """
-        ...
-
-    def estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
-        n_params = A.shape[-1]
-        A_T_W = A.swapaxes(-2, -1) * weights[..., None, :]
-
-        # Solve for vec(T) (row-major): squared error treats output columns separately,
-        # the penalty couples them.
-        gram = (
-            (A_T_W @ A)[..., :, None, :, None] * np.eye(2, dtype=A.dtype)[:, None, :]
-        ).reshape(*A.shape[:-2], 2 * n_params, 2 * n_params)
-        lhs = (
-            gram
-            + self.reg * self._non_similarity_projector()
-            + _CONDITIONING_RIDGE * np.eye(2 * n_params)
-        )
-
-        rhs = (A_T_W @ Y).reshape(*A.shape[:-2], 2 * n_params, 1)
-        vec_T = np.linalg.solve(lhs, rhs)
-        return vec_T.reshape(*A.shape[:-2], n_params, 2).astype(np.float32)
-
-    def estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
-        # Fit without the similarity penalty so extreme hypotheses remain extreme
-        # and can be rejected by scoring. The conditioning ridge keeps degenerate
-        # samples solvable; output columns can be fitted independently.
-        A_T = A.swapaxes(-2, -1)
-        lhs = A_T @ A + _CONDITIONING_RIDGE * np.eye(A.shape[-1], dtype=A.dtype)
-        return cast(f32Array, np.linalg.solve(lhs, A_T @ Y))
+    """Representation shared by models of the form Y = A @ T."""
 
     @staticmethod
-    def transform_points(A: f32Array, T: f32Array) -> f32Array:
+    def _apply(A: f32Array, T: f32Array) -> f32Array:
         return A @ T
 
     @staticmethod
-    def squared_residuals(A: f32Array, T: f32Array, Y: f32Array) -> f32Array:
+    def _squared_residuals(A: f32Array, T: f32Array, Y: f32Array) -> f32Array:
         # |a T - y|² = a T Tᵀ aᵀ - 2 a T yᵀ + |y|² is a dot product between per-point
         # features (a ⊗ a, a ⊗ y, |y|²) and per-hypothesis ones (T Tᵀ, -2 T, 1),
         # so one matrix product scores every hypothesis on every point.
@@ -271,33 +235,16 @@ class _LinearTransform(Transform):
         )
         return (hypothesis_features @ point_features.T).astype(np.float32)
 
-    def penalty(self, T: f32Array) -> f32Array:
-        vec_T = T.reshape(*T.shape[:-2], -1)
-        return np.einsum(
-            "...i,ij,...j->...", vec_T, self._non_similarity_projector(), vec_T
-        )
 
-    def _non_similarity_projector(self) -> f32Array:
-        basis = self.similarity_basis().reshape(4, -1).T.astype(np.float64)
-        projector = np.eye(basis.shape[0]) - basis @ np.linalg.pinv(basis)
-        return projector.astype(np.float32)
-
-
-@dataclass
-class AffineTransform(_LinearTransform):
-    """6-DOF affine transform: translation, rotation, scale, shear."""
+class _AffineFamily(_LinearTransform):
+    """Affine maps store translation in T[0] and the linear part in T[1:]."""
 
     @property
     def min_samples(self) -> int:
         return 3
 
-    def expand(self, X: f32Array, Y: f32Array) -> f32Array:
+    def _expand(self, X: f32Array) -> f32Array:
         return np.pad(X, [(0, 0)] * (X.ndim - 1) + [(1, 0)], constant_values=1)
-
-    def similarity_basis(self) -> f32Array:
-        return _similarity_basis(
-            identity=np.array([[0, 0], [1, 0], [0, 1]]), translation=np.array([1, 0, 0])
-        )
 
     def _preserves_orientation(self, X: f32Array, T: f32Array) -> bool:
         return bool(np.linalg.det(T[1:]) > 0)
@@ -320,87 +267,131 @@ class AffineTransform(_LinearTransform):
         )
 
 
-def _similarity_basis(
+@dataclass(kw_only=True)
+class AffineTransform(_AffineFamily):
+    """6-DOF affine transform: translation, rotation, scale, shear."""
+
+    reg: float = 0.005
+
+    def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
+        return _regularized_lstsq(A, Y, weights, self.reg, self._projector())
+
+    def _estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
+        return _sample_lstsq(A, Y)
+
+    def _penalty(self, T: f32Array) -> f32Array:
+        return self.reg * _quadratic_penalty(T, self._projector())
+
+    def _projector(self) -> f32Array:
+        return _non_similarity_projector(
+            identity=np.array([[0, 0], [1, 0], [0, 1]]), translation=np.array([1, 0, 0])
+        )
+
+
+def _regularized_lstsq(
+    A: f32Array, Y: f32Array, weights: f32Array, reg: float, projector: f32Array
+) -> f32Array:
+    """Minimize weighted squared error + reg * squared distance from similarity."""
+    n_params = A.shape[-1]
+    A_T_W = A.swapaxes(-2, -1) * weights[..., None, :]
+
+    # Solve for vec(T) (row-major): squared error treats output columns separately,
+    # the penalty couples them.
+    gram = (
+        (A_T_W @ A)[..., :, None, :, None] * np.eye(2, dtype=A.dtype)[:, None, :]
+    ).reshape(*A.shape[:-2], 2 * n_params, 2 * n_params)
+    lhs = gram + reg * projector + _CONDITIONING_RIDGE * np.eye(2 * n_params)
+
+    rhs = (A_T_W @ Y).reshape(*A.shape[:-2], 2 * n_params, 1)
+    vec_T = np.linalg.solve(lhs, rhs)
+    return vec_T.reshape(*A.shape[:-2], n_params, 2).astype(np.float32)
+
+
+def _sample_lstsq(A: f32Array, Y: f32Array) -> f32Array:
+    # Fit without the similarity penalty so extreme hypotheses remain extreme
+    # and can be rejected by scoring. The conditioning ridge keeps degenerate
+    # samples solvable; output columns can be fitted independently.
+    A_T = A.swapaxes(-2, -1)
+    lhs = A_T @ A + _CONDITIONING_RIDGE * np.eye(A.shape[-1], dtype=A.dtype)
+    return cast(f32Array, np.linalg.solve(lhs, A_T @ Y))
+
+
+def _quadratic_penalty(T: f32Array, projector: f32Array) -> f32Array:
+    vec_T = T.reshape(*T.shape[:-2], -1)
+    return np.einsum("...i,ij,...j->...", vec_T, projector, vec_T)
+
+
+def _non_similarity_projector(
     identity: NDArray[np.floating], translation: NDArray[np.floating]
 ) -> f32Array:
-    """Stack the x/y translations, `identity`, and `identity` rotated by 90°.
-
-    Returns a (4, K, 2) basis.
-    """
+    """Project off the translations, identity and 90° rotation in parameter space."""
     zeros = np.zeros_like(translation)
     x_shift = np.stack([translation, zeros], axis=-1)
     y_shift = np.stack([zeros, translation], axis=-1)
     rotated = identity @ np.array([[0, 1], [-1, 0]])
-    return np.stack([x_shift, y_shift, identity, rotated]).astype(np.float32)
+    # Match the float32 model parameters before computing the projector in float64.
+    maps = np.stack([x_shift, y_shift, identity, rotated]).astype(np.float32)
+    basis = maps.reshape(4, -1).T.astype(np.float64)
+    projector = np.eye(basis.shape[0]) - basis @ np.linalg.pinv(basis)
+    return projector.astype(np.float32)
 
 
-@dataclass
-class _CenteredAffineTransform(AffineTransform):
-    """Internal base for affine-like transforms estimated around centroids.
+def _centered_fit(
+    A: f32Array,
+    Y: f32Array,
+    weights: f32Array,
+    estimate_linear: Callable[[f32Array, f32Array], f32Array],
+) -> f32Array:
+    """Fit about weighted centroids, then recover translation."""
+    src_xy = A[..., 1:]
+    w = weights[..., None]
 
-    These models already constrain deformation: rigid and similarity cannot shear,
-    and independent stretch is intentional in the anisotropic model. No distortion
-    penalty is added.
-    """
+    w_sum = w.sum(axis=-2, keepdims=True)
+    src_center = (w * src_xy).sum(axis=-2, keepdims=True) / w_sum
+    dst_center = (w * Y).sum(axis=-2, keepdims=True) / w_sum
 
-    def estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
-        src_xy = A[..., 1:]
-        w = weights[..., None]
+    # Scaling centered points by sqrt(w) turns every unweighted moment below into
+    # its weighted counterpart.
+    sqrt_w = np.sqrt(w)
+    M = estimate_linear(sqrt_w * (src_xy - src_center), sqrt_w * (Y - dst_center))
+    t = dst_center - src_center @ M
 
-        w_sum = w.sum(axis=-2, keepdims=True)
-        src_center = (w * src_xy).sum(axis=-2, keepdims=True) / w_sum
-        dst_center = (w * Y).sum(axis=-2, keepdims=True) / w_sum
-
-        # Scaling centered points by sqrt(w) turns every unweighted moment below into
-        # its weighted counterpart.
-        sqrt_w = np.sqrt(w)
-        M = self.estimate_centered(
-            sqrt_w * (src_xy - src_center), sqrt_w * (Y - dst_center)
-        )
-        t = dst_center - src_center @ M
-
-        return np.concatenate([t, M], axis=-2)
-
-    @abstractmethod
-    def estimate_centered(
-        self, src_centered: f32Array, dst_centered: f32Array
-    ) -> f32Array:
-        """Estimate the 2x2 linear part from (sqrt-weighted) centered points."""
-        ...
-
-    def penalty(self, T: f32Array) -> f32Array:
-        return np.zeros(T.shape[:-2], dtype=T.dtype)
-
-    def estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
-        # Unlike AffineTransform's sample fit, hypotheses must satisfy this model's
-        # constraints.
-        return self.estimate(A, Y, np.ones(Y.shape[:-1], dtype=np.float32))
+    return np.concatenate([t, M], axis=-2)
 
 
-@dataclass
-class RigidTransform(_CenteredAffineTransform):
+@dataclass(kw_only=True)
+class RigidTransform(_AffineFamily):
     """3-DOF rigid transform: translation and rotation only (no scale)."""
 
-    def estimate_centered(
-        self, src_centered: f32Array, dst_centered: f32Array
-    ) -> f32Array:
-        return _estimate_rigid_matrix(src_centered, dst_centered)
+    def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
+        return _centered_fit(A, Y, weights, _estimate_rigid_matrix)
 
 
-@dataclass
-class SimilarityTransform(_CenteredAffineTransform):
+@dataclass(kw_only=True)
+class SimilarityTransform(_AffineFamily):
     """4-DOF similarity transform: translation, rotation, uniform scale."""
 
-    def estimate_centered(
-        self, src_centered: f32Array, dst_centered: f32Array
-    ) -> f32Array:
-        R = _estimate_rigid_matrix(src_centered, dst_centered)
-        numerator = np.sum(
-            (src_centered @ R) * dst_centered, axis=(-2, -1), keepdims=True
-        )
-        denominator = np.sum(src_centered**2, axis=(-2, -1), keepdims=True)
-        scale = numerator / np.maximum(denominator, 1e-8)
-        return cast(f32Array, scale * R)
+    def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
+        return _centered_fit(A, Y, weights, _similarity_matrix)
+
+
+@dataclass(kw_only=True)
+class AnisotropicSimilarityTransform(_AffineFamily):
+    """5-DOF transform: translation, rotation, and two independent axis scales.
+
+    The scales run along either the template's or the image's axes.
+    """
+
+    def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
+        return _centered_fit(A, Y, weights, _anisotropic_matrix)
+
+
+def _similarity_matrix(src_centered: f32Array, dst_centered: f32Array) -> f32Array:
+    R = _estimate_rigid_matrix(src_centered, dst_centered)
+    numerator = np.sum((src_centered @ R) * dst_centered, axis=(-2, -1), keepdims=True)
+    denominator = np.sum(src_centered**2, axis=(-2, -1), keepdims=True)
+    scale = numerator / np.maximum(denominator, 1e-8)
+    return cast(f32Array, scale * R)
 
 
 def _estimate_rigid_matrix(src_centered: f32Array, dst_centered: f32Array) -> f32Array:
@@ -414,36 +405,27 @@ def _nearest_rotation(M: NDArray[np.floating]) -> f32Array:
     return U @ Vt
 
 
-@dataclass
-class AnisotropicSimilarityTransform(_CenteredAffineTransform):
-    """5-DOF transform: translation, rotation, and two independent axis scales.
+def _anisotropic_matrix(src_centered: f32Array, dst_centered: f32Array) -> f32Array:
+    # Solve both ridge-regularized least-squares problems exactly: scales along the
+    # template's axes then rotation (M = D R), or rotation then scales along the
+    # image's axes (M = R D). With row vectors the objective is
+    # tr(M^T S M) - 2 tr(M^T B) + const. Both solvers allow negative scales, so
+    # either candidate may be mirrored. Prefer an orientation-preserving candidate,
+    # then the lower objective; if both are mirrored, `fit` reports an infinite
+    # loss. Neither solver looks for a proper alternative to a mirrored optimum.
+    src, dst = src_centered.astype(np.float64), dst_centered.astype(np.float64)
+    S = src.swapaxes(-2, -1) @ src + _CONDITIONING_RIDGE * np.eye(2)
+    B = src.swapaxes(-2, -1) @ dst
 
-    The scales run along either the template's or the image's axes.
-    """
+    candidates = np.stack([_scale_then_rotate(S, B), _rotate_then_scale(S, B)])
+    quadratic = np.einsum("...ji,...jk,...ki->...", candidates, S, candidates)
+    errors = quadratic - 2 * np.einsum("...ji,...ji->...", candidates, B)
+    proper = np.linalg.det(candidates) > 0
 
-    def estimate_centered(
-        self, src_centered: f32Array, dst_centered: f32Array
-    ) -> f32Array:
-        # Solve both ridge-regularized least-squares problems exactly: scales along the
-        # template's axes then rotation (M = D R), or rotation then scales along the
-        # image's axes (M = R D). With row vectors the objective is
-        # tr(M^T S M) - 2 tr(M^T B) + const. Both solvers allow negative scales, so
-        # either candidate may be mirrored. Prefer an orientation-preserving candidate,
-        # then the lower objective; if both are mirrored, `fit` reports an infinite
-        # loss. Neither solver looks for a proper alternative to a mirrored optimum.
-        src, dst = src_centered.astype(np.float64), dst_centered.astype(np.float64)
-        S = src.swapaxes(-2, -1) @ src + _CONDITIONING_RIDGE * np.eye(2)
-        B = src.swapaxes(-2, -1) @ dst
-
-        candidates = np.stack([_scale_then_rotate(S, B), _rotate_then_scale(S, B)])
-        quadratic = np.einsum("...ji,...jk,...ki->...", candidates, S, candidates)
-        errors = quadratic - 2 * np.einsum("...ji,...ji->...", candidates, B)
-        proper = np.linalg.det(candidates) > 0
-
-        tie = proper[0] == proper[1]
-        use_first = (proper[0] > proper[1]) | (tie & (errors[0] <= errors[1]))
-        best = np.where(use_first[..., None, None], candidates[0], candidates[1])
-        return best.astype(np.float32)
+    tie = proper[0] == proper[1]
+    use_first = (proper[0] > proper[1]) | (tie & (errors[0] <= errors[1]))
+    best = np.where(use_first[..., None, None], candidates[0], candidates[1])
+    return best.astype(np.float32)
 
 
 def _scale_then_rotate(
@@ -522,27 +504,37 @@ def _rotate_then_scale(
     return np.stack([p + q, p - q], axis=-1) / 2
 
 
-@dataclass
+@dataclass(kw_only=True)
 class BernsteinTransform(_LinearTransform):
     """Transform using Bernstein polynomial basis. Numerically stable on [0,1]^2."""
 
     degrees: int = 2
+    reg: float = 0.005
 
     @property
     def min_samples(self) -> int:
         return (self.degrees + 1) ** 2
 
-    def expand(self, X: f32Array, Y: f32Array) -> f32Array:
+    def _expand(self, X: f32Array) -> f32Array:
         Bx = _bernstein_basis(X[..., 0], self.degrees)
         By = _bernstein_basis(X[..., 1], self.degrees)
         return (By[..., :, None] * Bx[..., None, :]).reshape(*X.shape[:-1], -1)
 
-    def similarity_basis(self) -> f32Array:
+    def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
+        return _regularized_lstsq(A, Y, weights, self.reg, self._projector())
+
+    def _estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
+        return _sample_lstsq(A, Y)
+
+    def _penalty(self, T: f32Array) -> f32Array:
+        return self.reg * _quadratic_penalty(T, self._projector())
+
+    def _projector(self) -> f32Array:
         # Bernstein bases reproduce linear maps: the identity's control points are the
         # uniform grid (i/d, j/d).
         steps = np.linspace(0, 1, self.degrees + 1)
         grid = np.stack(np.meshgrid(steps, steps), axis=-1).reshape(-1, 2)
-        return _similarity_basis(identity=grid, translation=np.ones(len(grid)))
+        return _non_similarity_projector(identity=grid, translation=np.ones(len(grid)))
 
     def warp(self, image: u8Array, template_shape: tuple[int, int]) -> u8Array:
         height, width = template_shape
@@ -576,55 +568,57 @@ def _remap(image: u8Array, maps: NDArray[np.floating]) -> u8Array:
     )
 
 
-@dataclass
+@dataclass(kw_only=True)
 class PerspectiveTransform(Transform):
-    """8-DOF homography/perspective transform. Maps lines to lines."""
+    """8-DOF homography. `matrix_` is the transposed, normalized homography.
+
+    `reg` affects hypothesis scoring and IRLS step acceptance, not the DLT solve.
+    """
+
+    reg: float = 0.005
 
     @property
     def min_samples(self) -> int:
         return 4
 
-    def expand(self, X: f32Array, Y: f32Array) -> f32Array:
-        A = np.zeros((*X.shape[:-1], 2, 9), dtype=X.dtype)
+    def _expand(self, X: f32Array) -> f32Array:
+        return np.pad(X, [(0, 0)] * (X.ndim - 1) + [(0, 1)], constant_values=1)
 
-        A[..., 0, :2] = X
-        A[..., 0, 2] = 1
-        A[..., 0, 6:] = A[..., 0, :3] * -Y[..., :1]
-        A[..., 1, 3:6] = A[..., 0, :3]
-        A[..., 1, 6:] = A[..., 0, :3] * -Y[..., 1:]
-
-        return A
-
-    def estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
-        WA = (A * np.sqrt(weights)[..., None, None]).reshape(*A.shape[:-3], -1, 9)
+    def _estimate(self, A: f32Array, Y: f32Array, weights: f32Array) -> f32Array:
+        # Only the DLT solve needs target-dependent rows. Sampling and scoring
+        # work directly with homogeneous source points.
+        rows = np.zeros((*A.shape[:-1], 2, 9), dtype=A.dtype)
+        rows[..., 0, :3] = rows[..., 1, 3:6] = A
+        rows[..., 6:] = -Y[..., None] * A[..., None, :]
+        WA = (rows * np.sqrt(weights)[..., None, None]).reshape(*A.shape[:-2], -1, 9)
         # The reduced SVD skips the large unused U, but a 4-point sample's 8 rows only
         # give its null vector in full.
         _, _, Vh = np.linalg.svd(WA, full_matrices=WA.shape[-2] < 9)
-        H = Vh[..., -1, :].reshape(*A.shape[:-3], 3, 3)
+        H = Vh[..., -1, :].reshape(*A.shape[:-2], 3, 3)
         H /= H[..., -1:, -1:]
         return H.swapaxes(-2, -1)
 
-    def estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
+    def _estimate_sample(self, A: f32Array, Y: f32Array) -> f32Array:
         # A 4-point sample determines H exactly, so skip the per-sample SVD (numpy's
         # batched SVD is slow for tiny matrices): map the projective basis onto each
         # point set in closed form and compose. Degenerate samples come out non-finite.
         with np.errstate(divide="ignore", invalid="ignore"):
-            H = _from_basis(Y) @ _adjugate(_from_basis(A[..., 0, :2]))
+            H = _from_basis(Y) @ _adjugate(_from_basis(A[..., :2]))
             H /= H[..., -1:, -1:]
         return H.swapaxes(-2, -1).astype(np.float32)
 
     @staticmethod
-    def transform_points(A: f32Array, T: f32Array) -> f32Array:
-        Y_hat = A[..., 0, :3] @ T
+    def _apply(A: f32Array, T: f32Array) -> f32Array:
+        Y_hat = A @ T
         w = Y_hat[..., -1:]
         w = np.where(w == 0, np.finfo(w.dtype).eps, w)
         return (Y_hat[..., :-1] / w).astype(np.float32)
 
     @staticmethod
-    def squared_residuals(A: f32Array, T: f32Array, Y: f32Array) -> f32Array:
+    def _squared_residuals(A: f32Array, T: f32Array, Y: f32Array) -> f32Array:
         # One matrix product for every hypothesis, unpacked into separate x/y/w planes
-        # (much faster than transform_points' batched matmul and interleaved output).
-        x, y, w = np.einsum("nj,...jc->c...n", A[:, 0, :3], T, optimize=True)
+        # (faster than batched matmul with interleaved output).
+        x, y, w = np.einsum("nj,...jc->c...n", A, T, optimize=True)
         w = np.where(w == 0, np.finfo(w.dtype).eps, w)
         return cast(f32Array, (x / w - Y[:, 0]) ** 2 + (y / w - Y[:, 1]) ** 2)
 
@@ -638,14 +632,16 @@ class PerspectiveTransform(Transform):
         )
         return bool(np.all(corners @ T[:, 2] * np.linalg.det(T) > 0))
 
-    def penalty(self, T: f32Array) -> f32Array:
+    def _penalty(self, T: f32Array) -> f32Array:
         # T is H transposed (normalized so H[2, 2] = 1): T[:2, :2] is the linear part,
         # T[:2, 2] the perspective terms.
         M = T[..., :2, :2]
         shear_and_stretch = (
             (M[..., 0, 0] - M[..., 1, 1]) ** 2 + (M[..., 0, 1] + M[..., 1, 0]) ** 2
         ) / 2
-        return cast(f32Array, shear_and_stretch + (T[..., :2, 2] ** 2).sum(axis=-1))
+        return cast(
+            f32Array, self.reg * (shear_and_stretch + (T[..., :2, 2] ** 2).sum(axis=-1))
+        )
 
     def warp(self, image: u8Array, template_shape: tuple[int, int]) -> u8Array:
         T = self.matrix_.copy()

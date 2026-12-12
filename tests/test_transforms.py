@@ -51,7 +51,7 @@ def test_estimate_rigid_transform(batch_size: int | None) -> None:
     A[..., 0] = 1
     Y = A @ T
 
-    estimated_T = rigid.estimate(A, Y, uniform_weights(Y))
+    estimated_T = rigid._estimate(A, Y, uniform_weights(Y))
     assert estimated_T.shape == expected_shape
     np.testing.assert_array_almost_equal(estimated_T, T, 5)
     assert estimated_T.dtype == np.float32
@@ -60,7 +60,7 @@ def test_estimate_rigid_transform(batch_size: int | None) -> None:
         T_scaled = T.copy()
         T_scaled[1:] *= 2
         Y_scaled = A @ T_scaled
-        estimated_T_scaled = rigid.estimate(A, Y_scaled, uniform_weights(Y_scaled))
+        estimated_T_scaled = rigid._estimate(A, Y_scaled, uniform_weights(Y_scaled))
         assert not np.allclose(estimated_T_scaled, T_scaled, atol=1e-5)
 
 
@@ -71,7 +71,7 @@ def test_estimate_similarity_transform(batch_size: int | None) -> None:
     A: NDArray[np.float32]
     expected_shape: tuple[int, ...]
 
-    similarity = transforms.SimilarityTransform(reg=0.0)
+    similarity = transforms.SimilarityTransform()
 
     if batch_size is None:
         theta = 1.234
@@ -105,7 +105,7 @@ def test_estimate_similarity_transform(batch_size: int | None) -> None:
     A[..., 0] = 1
     Y = A @ T
 
-    estimated_T = similarity.estimate(A, Y, uniform_weights(Y))
+    estimated_T = similarity._estimate(A, Y, uniform_weights(Y))
     assert estimated_T.shape == expected_shape
     np.testing.assert_array_almost_equal(estimated_T, T, 5)
     assert estimated_T.dtype == np.float32
@@ -132,8 +132,8 @@ def test_similarity_transform_uses_least_squares_uniform_scale_with_noise() -> N
     )
     Y = Y_without_noise + noise
 
-    similarity = transforms.SimilarityTransform(reg=0.0)
-    estimated_T = similarity.estimate(A, Y, uniform_weights(Y))
+    similarity = transforms.SimilarityTransform()
+    estimated_T = similarity._estimate(A, Y, uniform_weights(Y))
 
     estimated_scale = np.sqrt(np.sum(estimated_T[1:] ** 2) / 2)
     assert estimated_scale == pytest.approx(scale, abs=1e-3)
@@ -157,8 +157,8 @@ def test_similarity_transform_does_not_fit_anisotropic_scale() -> None:
     A[..., 0] = 1
     Y = A @ T
 
-    similarity = transforms.SimilarityTransform(reg=0.0)
-    estimated_T = similarity.estimate(A, Y, uniform_weights(Y))
+    similarity = transforms.SimilarityTransform()
+    estimated_T = similarity._estimate(A, Y, uniform_weights(Y))
     estimated_M = estimated_T[1:]
     estimated_MTM = estimated_M.T @ estimated_M
 
@@ -185,8 +185,8 @@ def test_anisotropic_similarity_transform_rotate_then_scale() -> None:
     A[..., 0] = 1
     Y = A @ T
 
-    anisotropic = transforms.AnisotropicSimilarityTransform(reg=0.0)
-    estimated_T = anisotropic.estimate(A, Y, uniform_weights(Y))
+    anisotropic = transforms.AnisotropicSimilarityTransform()
+    estimated_T = anisotropic._estimate(A, Y, uniform_weights(Y))
     np.testing.assert_array_almost_equal(estimated_T, T, 5)
 
 
@@ -208,8 +208,8 @@ def test_anisotropic_similarity_transform_scale_then_rotate() -> None:
     A[..., 0] = 1
     Y = A @ T
 
-    anisotropic = transforms.AnisotropicSimilarityTransform(reg=0.0)
-    estimated_T = anisotropic.estimate(A, Y, uniform_weights(Y))
+    anisotropic = transforms.AnisotropicSimilarityTransform()
+    estimated_T = anisotropic._estimate(A, Y, uniform_weights(Y))
     np.testing.assert_array_almost_equal(estimated_T, T, 5)
 
 
@@ -228,8 +228,8 @@ def test_anisotropic_similarity_transform_finds_the_least_squares_fit(
     ).astype(np.float32)
 
     transform = transforms.AnisotropicSimilarityTransform()
-    A = transform.expand(X, Y)
-    T = transform.estimate(A, Y, uniform_weights(Y))
+    A = transform._expand(X)
+    T = transform._estimate(A, Y, uniform_weights(Y))
     M = T[1:]
     # Orthogonal rows (D R) or columns (R D).
     assert min(abs(M[0] @ M[1]), abs(M[:, 0] @ M[:, 1])) < 1e-5
@@ -289,7 +289,7 @@ def test_anisotropic_similarity_transform_prefers_the_better_mirrored_fit() -> N
     Y = (X @ M).astype(np.float32)
 
     transform = transforms.AnisotropicSimilarityTransform()
-    T = transform.estimate(transform.expand(X, Y), Y, uniform_weights(Y))
+    T = transform._estimate(transform._expand(X), Y, uniform_weights(Y))
     assert np.allclose(T[1:], M, atol=1e-5)
 
 
@@ -298,7 +298,7 @@ def test_bernstein_basis_partition_of_unity() -> None:
     X = rng.uniform(0, 1, (100, 2)).astype(np.float32)
 
     bernstein = transforms.BernsteinTransform(degrees=2)
-    A = bernstein.expand(X, X)
+    A = bernstein._expand(X)
     assert A.shape == (100, 9)
     np.testing.assert_array_almost_equal(A.sum(axis=-1), np.ones(100), 6)
 
@@ -308,7 +308,7 @@ def test_bernstein_basis_nonnegative() -> None:
     X = rng.uniform(0, 1, (100, 2)).astype(np.float32)
 
     bernstein = transforms.BernsteinTransform(degrees=2)
-    A = bernstein.expand(X, X)
+    A = bernstein._expand(X)
     assert np.all(A >= 0)
 
 
@@ -319,10 +319,10 @@ def test_estimate_quadratic_bernstein_transform() -> None:
     T_true = rng.standard_normal((9, 2)).astype(np.float32) * 0.1
 
     bernstein = transforms.BernsteinTransform(degrees=2, reg=0.0)
-    A = bernstein.expand(X, X)
+    A = bernstein._expand(X)
     Y = (A @ T_true).astype(np.float32)
 
-    estimated_T = bernstein.estimate(A, Y, uniform_weights(Y))
+    estimated_T = bernstein._estimate(A, Y, uniform_weights(Y))
     assert estimated_T.shape == (9, 2)
     np.testing.assert_array_almost_equal(estimated_T, T_true, 5)
 
@@ -346,16 +346,16 @@ def test_estimate_weight_acts_like_point_multiplicity(
     Y = (
         X @ np.array([[0.9, 0.2], [-0.1, 1.1]]) + 0.1 + rng.normal(0, 0.05, X.shape)
     ).astype(np.float32)
-    A = transform.expand(X, Y)
+    A = transform._expand(X)
 
     weights = np.ones(30, dtype=np.float32)
     weights[:5] = 2
     weights[-5:] = 0
     multiplicity = weights.astype(np.int64)
 
-    weighted = transform.estimate(A, Y, weights)
+    weighted = transform._estimate(A, Y, weights)
     duplicated_Y = Y.repeat(multiplicity, axis=0)
-    duplicated = transform.estimate(
+    duplicated = transform._estimate(
         A.repeat(multiplicity, axis=0), duplicated_Y, uniform_weights(duplicated_Y)
     )
     np.testing.assert_allclose(weighted, duplicated, atol=1e-4)
@@ -373,31 +373,27 @@ def test_estimate_perspective_transform(batch_size: int | None) -> None:
     Y = (Y_homogeneous[..., :2] / Y_homogeneous[..., 2:]).astype(np.float32)
 
     perspective = transforms.PerspectiveTransform()
-    A = perspective.expand(X, Y)
-    estimated_T = perspective.estimate(A, Y, uniform_weights(Y))
+    A = perspective._expand(X)
+    estimated_T = perspective._estimate(A, Y, uniform_weights(Y))
 
     assert estimated_T.shape == (*batch_shape, 3, 3)
     np.testing.assert_allclose(estimated_T, H.swapaxes(-2, -1), atol=1e-3)
-    np.testing.assert_allclose(
-        perspective.transform_points(A, estimated_T), Y, atol=1e-4
-    )
+    np.testing.assert_allclose(perspective._apply(A, estimated_T), Y, atol=1e-4)
 
 
 def test_perspective_estimate_sample_matches_the_least_squares_solution() -> None:
-    # The closed-form 4-point solve must agree with estimate's SVD on minimal samples.
+    # The closed-form 4-point solve must agree with _estimate's SVD on minimal samples.
     rng = np.random.default_rng(0)
     X = rng.uniform(0, 1, (100, 4, 2)).astype(np.float32)
     Y = (X + rng.normal(0, 0.1, X.shape)).astype(np.float32)
     perspective = transforms.PerspectiveTransform()
-    A = perspective.expand(X, Y)
+    A = perspective._expand(X)
 
-    closed_form = perspective.estimate_sample(A, Y)
+    closed_form = perspective._estimate_sample(A, Y)
     np.testing.assert_allclose(
-        closed_form, perspective.estimate(A, Y, uniform_weights(Y)), atol=1e-3
+        closed_form, perspective._estimate(A, Y, uniform_weights(Y)), atol=1e-3
     )
-    np.testing.assert_allclose(
-        perspective.transform_points(A, closed_form), Y, atol=1e-3
-    )
+    np.testing.assert_allclose(perspective._apply(A, closed_form), Y, atol=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -416,14 +412,14 @@ def test_squared_residuals_match_transformed_points(
     # Inlier-scale noise: squared residuals are ~1e-5 of the squared coordinates,
     # small enough that computing them by cancellation in float32 would fail.
     Y = (X + rng.normal(0, 0.003, X.shape)).astype(np.float32)
-    A = transform.expand(X, Y)
+    A = transform._expand(X)
     samples = rng.choice(len(X), (5, transform.min_samples))
-    Ts = transform.estimate_sample(A[samples], Y[samples])
+    Ts = transform._estimate_sample(A[samples], Y[samples])
 
     for T in [Ts, Ts[0]]:
-        expected = ((transform.transform_points(A, T) - Y) ** 2).sum(-1)
+        expected = ((transform._apply(A, T) - Y) ** 2).sum(-1)
         np.testing.assert_allclose(
-            transform.squared_residuals(A, T, Y), expected, rtol=1e-3, atol=1e-10
+            transform._squared_residuals(A, T, Y), expected, rtol=1e-3, atol=1e-10
         )
 
 
@@ -457,18 +453,18 @@ def perspective_params(
     ("transform", "to_params"),
     [
         (
-            transforms.AffineTransform(),
+            transforms.AffineTransform(reg=1.0),
             lambda L, t: np.vstack([t, L]).astype(np.float32),
         ),
         (
-            transforms.BernsteinTransform(degrees=2),
+            transforms.BernsteinTransform(reg=1.0, degrees=2),
             lambda L, t: bernstein_params(2, L, t),
         ),
         (
-            transforms.BernsteinTransform(degrees=3),
+            transforms.BernsteinTransform(reg=1.0, degrees=3),
             lambda L, t: bernstein_params(3, L, t),
         ),
-        (transforms.PerspectiveTransform(), perspective_params),
+        (transforms.PerspectiveTransform(reg=1.0), perspective_params),
     ],
 )
 def test_penalty_ignores_similarity_and_charges_shear(
@@ -479,8 +475,8 @@ def test_penalty_ignores_similarity_and_charges_shear(
 ) -> None:
     similarity = to_params(*similarity_then_shear(0.0))
     sheared = to_params(*similarity_then_shear(0.3))
-    assert transform.penalty(similarity) == pytest.approx(0.0, abs=1e-6)
-    assert transform.penalty(sheared) > 1e-2
+    assert transform._penalty(similarity) == pytest.approx(0.0, abs=1e-6)
+    assert transform._penalty(sheared) > 1e-2
 
 
 @pytest.mark.parametrize(
@@ -498,9 +494,9 @@ def test_strong_regularization_does_not_bias_similarity_fits(
     X = rng.uniform(0, 1, (40, 2)).astype(np.float32)
     Y = (X @ L + t).astype(np.float32)
 
-    A = transform.expand(X, Y)
-    estimated_T = transform.estimate(A, Y, uniform_weights(Y))
-    np.testing.assert_allclose(transform.transform_points(A, estimated_T), Y, atol=1e-4)
+    A = transform._expand(X)
+    estimated_T = transform._estimate(A, Y, uniform_weights(Y))
+    np.testing.assert_allclose(transform._apply(A, estimated_T), Y, atol=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -522,6 +518,31 @@ def test_fit_respects_model_constraints(
     singular_values = np.linalg.svd(transform.matrix_[1:], compute_uv=False)
     np.testing.assert_allclose(
         singular_values, expected_singular_values(singular_values), atol=1e-4
+    )
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        transforms.AffineTransform(),
+        transforms.RigidTransform(),
+        transforms.SimilarityTransform(),
+        transforms.AnisotropicSimilarityTransform(),
+        transforms.PerspectiveTransform(),
+        transforms.BernsteinTransform(),
+    ],
+)
+def test_transform_points_maps_new_template_points(
+    transform: transforms.Transform,
+) -> None:
+    rng = np.random.default_rng(42)
+    X = rng.uniform(0, 0.8, (40, 2)).astype(np.float32)
+    offset = np.array([0.15, 0.05], dtype=np.float32)
+    transform.fit(X, X + offset, uniform_weights(X))
+
+    points = rng.uniform(0.2, 0.6, (2, 5, 2)).astype(np.float32)
+    np.testing.assert_allclose(
+        transform.transform_points(points), points + offset, atol=1e-4
     )
 
 
@@ -605,10 +626,10 @@ def test_irls_rejects_non_finite_steps(monkeypatch: pytest.MonkeyPatch) -> None:
     rng = np.random.default_rng(0)
     X = rng.uniform(0, 1, (20, 2)).astype(np.float32)
     transform = transforms.AffineTransform()
-    # RANSAC fits samples with estimate_sample; only IRLS steps go through estimate.
+    # RANSAC fits samples with _estimate_sample; only IRLS steps use _estimate.
     monkeypatch.setattr(
         transform,
-        "estimate",
+        "_estimate",
         lambda A, Y, weights: np.full((3, 2), np.nan, dtype=np.float32),
     )
 

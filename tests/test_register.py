@@ -95,9 +95,8 @@ def test_register_rescaled_copy_maps_pixel_centers(scale: float) -> None:
 
     ys, xs = np.mgrid[0 : template.shape[0] : 256, 0 : template.shape[1] : 256]
     template_points = np.stack([xs.ravel(), ys.ravel()], axis=-1)
-    T = transform.matrix_
-    normalized = template_points / max(template.shape)
-    image_points = (T[0] + normalized @ T[1:]) * max(image.shape)
+    normalized = (template_points / max(template.shape)).astype(np.float32)
+    image_points = transform.transform_points(normalized) * max(image.shape)
 
     # cv2.resize aligns pixel centers: template pixel x lands on image pixel
     # (x + 0.5) * scale - 0.5.
