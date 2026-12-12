@@ -512,13 +512,15 @@ def _rotate_then_scale(
 
 @dataclass(kw_only=True)
 class BernsteinTransform(_LinearTransform):
-    """Transform using Bernstein polynomial basis. Numerically stable on [0,1]^2."""
+    """Bernstein polynomial transform of degree 1 or higher, stable on [0,1]^2."""
 
     degrees: int = 2
     reg: float = 0.005
 
     @property
     def min_samples(self) -> int:
+        if self.degrees < 1:
+            raise ValueError("Bernstein degrees must be at least 1")
         return (self.degrees + 1) ** 2
 
     def _expand(self, X: f32Array) -> f32Array:

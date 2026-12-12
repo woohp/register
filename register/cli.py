@@ -48,7 +48,9 @@ def main(
     method: Annotated[Method, Option("--method", "-m")] = Method.perspective,
     degrees: Annotated[
         int,
-        Option("--degrees", "-d", help="Polynomial degree for the bernstein method."),
+        Option(
+            "--degrees", "-d", min=1, help="Polynomial degree for the bernstein method."
+        ),
     ] = 2,
     out_path: Annotated[str, Option("--out", "-o")] = "registered.png",
     blend_path: Annotated[

@@ -173,6 +173,14 @@ def test_anisotropic_similarity_transform_prefers_the_better_mirrored_fit() -> N
     assert np.allclose(T[1:], M, atol=1e-5)
 
 
+@pytest.mark.parametrize("degrees", [0, -1])
+def test_bernstein_fit_rejects_nonpositive_degrees(degrees: int) -> None:
+    transform = transforms.BernsteinTransform(degrees=degrees)
+    points = np.eye(2, dtype=np.float32)
+    with pytest.raises(ValueError, match="degrees must be at least 1"):
+        transform.fit(points, points, uniform_weights(points))
+
+
 def test_bernstein_basis_partition_of_unity() -> None:
     rng = np.random.default_rng(42)
     X = rng.uniform(0, 1, (100, 2)).astype(np.float32)
