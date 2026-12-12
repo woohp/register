@@ -1,6 +1,6 @@
 .PHONY: format fformat lint
 
-python_files = register tests
+python_files = register tests benchmarks
 
 format:
 	ruff check --fix-only --ignore F401 $(python_files)
