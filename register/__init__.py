@@ -2,7 +2,7 @@ import itertools
 import math
 from collections import defaultdict
 from collections.abc import Sequence
-from typing import cast
+from typing import NamedTuple, cast
 
 import cv2
 import numpy as np
@@ -25,23 +25,35 @@ f32Array = NDArray[np.float32]
 u8Array = NDArray[np.uint8]
 
 
+class Features(NamedTuple):
+    """Normalized (x, y) points and their binary descriptors, one row per point."""
+
+    points: f32Array
+    descriptors: u8Array
+
+
+class Matches(NamedTuple):
+    """Corresponding normalized points and weights, best matches first."""
+
+    image_points: f32Array
+    template_points: f32Array
+    weights: f32Array
+
+
 def register_image[T: Transform](image: u8Array, template: u8Array, transform: T) -> T:
     """Fit `transform` to map template coordinates to image coordinates and return it.
 
     Read `transform.loss_` to reject bad registrations, and `transform.warp` to align
     the image to the template.
     """
-    image_keypoints, image_descriptors = detect_features(image)
-    template_keypoints, template_descriptors = detect_features(template)
-    _check_enough("keypoints in the image", len(image_keypoints), transform)
-    _check_enough("keypoints in the template", len(template_keypoints), transform)
+    image_features = detect_features(image)
+    reference = detect_features(template)
+    _check_enough("keypoints in the image", len(image_features.points), transform)
+    _check_enough("keypoints in the template", len(reference.points), transform)
 
-    image_points, template_points, weights = do_match(
-        image_keypoints, image_descriptors, template_keypoints, template_descriptors
-    )
-    _check_enough("matches", len(image_points), transform)
-
-    return transform.fit(template_points, image_points, weights)
+    matches = match_features(image_features, reference)
+    _check_enough("matches", len(matches.image_points), transform)
+    return transform.fit(matches.template_points, matches.image_points, matches.weights)
 
 
 def _check_enough(what: str, count: int, transform: Transform) -> None:
@@ -66,7 +78,7 @@ def aspect_aware_resize(image: u8Array, max_size: float) -> u8Array:
     return cast(u8Array, cv2.resize(image, (0, 0), None, ratio, ratio, interpolation))
 
 
-def detect_features(image: u8Array) -> tuple[f32Array, u8Array]:
+def detect_features(image: u8Array) -> Features:
     """Detect keypoints on a downscaled copy of `image`.
 
     Coordinates are normalized by the image's longest side.
@@ -85,14 +97,14 @@ def detect_features(image: u8Array) -> tuple[f32Array, u8Array]:
 
     if not keypoints:  # descriptors is None rather than an empty array in this case
         no_descriptors = np.empty((0, DESCRIPTOR_BITS // 8), dtype=np.uint8)
-        return np.empty((0, 2), dtype=np.float32), no_descriptors
+        return Features(np.empty((0, 2), dtype=np.float32), no_descriptors)
 
     keypoints_array = np.array([kp.pt for kp in keypoints], dtype=np.float32)
     # cv2.resize aligns pixel centers, so a small-image coordinate maps back as
     # (x + 0.5) / ratio - 0.5.
     ratio = TARGET_MAX_SIZE / max_size
     keypoints_array = ((keypoints_array + 0.5) / ratio - 0.5) / max_size
-    return keypoints_array, cast(u8Array, descriptors)
+    return Features(keypoints_array, cast(u8Array, descriptors))
 
 
 def _strongest_per_scale(
@@ -121,18 +133,14 @@ def _strongest_per_scale(
     return list(itertools.islice(taken, limit))
 
 
-def do_match(
-    image_keypoints: f32Array,
-    image_descriptors: u8Array,
-    template_keypoints: f32Array,
-    template_descriptors: u8Array,
-) -> tuple[f32Array, f32Array, f32Array]:
+def match_features(image: Features, template: Features) -> Matches:
+    """Match binary descriptors in both directions, returning the best matches first."""
     # Each keypoint's two nearest neighbors on the other side, closest first.
     image_top2_distances, image_top2 = _hamming_top2(
-        image_descriptors, template_descriptors
+        image.descriptors, template.descriptors
     )
     template_top2_distances, template_top2 = _hamming_top2(
-        template_descriptors, image_descriptors
+        template.descriptors, image.descriptors
     )
 
     image_gap = image_top2_distances[:, 1] - image_top2_distances[:, 0]
@@ -144,7 +152,7 @@ def do_match(
     # most once. Tie-breaking cannot change the result: a tie for the nearest
     # neighbor leaves a gap of 0, which fails both margins.
     best_template = image_top2[:, 0]
-    mutual = template_top2[best_template, 0] == np.arange(len(image_descriptors))
+    mutual = template_top2[best_template, 0] == np.arange(len(image.descriptors))
     keep_image = image_unambiguous & mutual & template_unambiguous[best_template]
 
     matched_template = best_template[keep_image]
@@ -153,8 +161,8 @@ def do_match(
         * (-MATCH_WEIGHT_DECAY / DESCRIPTOR_BITS)
     )
 
-    image_points = image_keypoints[keep_image]
-    template_points = template_keypoints[matched_template]
+    image_points = image.points[keep_image]
+    template_points = template.points[matched_template]
 
     order = np.argsort(weights)[::-1]
     image_points = image_points[order]
@@ -165,7 +173,7 @@ def do_match(
     template_points.flags.writeable = False
     weights.flags.writeable = False
 
-    return image_points, template_points, weights
+    return Matches(image_points, template_points, weights)
 
 
 def _hamming_top2(

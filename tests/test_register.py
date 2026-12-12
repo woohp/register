@@ -105,7 +105,7 @@ def test_register_rescaled_copy_maps_pixel_centers(scale: float) -> None:
     )
 
 
-def test_do_match_keeps_only_mutual_nearest_neighbors() -> None:
+def test_match_features_keeps_only_mutual_nearest_neighbors() -> None:
     rng = np.random.default_rng(0)
     template_descriptors = rng.integers(
         0, 256, (3, register.DESCRIPTOR_BITS // 8), dtype=np.uint8
@@ -123,13 +123,14 @@ def test_do_match_keeps_only_mutual_nearest_neighbors() -> None:
     image_keypoints = np.arange(8, dtype=np.float32).reshape(4, 2)
     template_keypoints = np.arange(6, dtype=np.float32).reshape(3, 2) + 100
 
-    image_points, template_points, _ = register.do_match(
-        image_keypoints, image_descriptors, template_keypoints, template_descriptors
+    matched = register.match_features(
+        register.Features(image_keypoints, image_descriptors),
+        register.Features(template_keypoints, template_descriptors),
     )
 
     matches = {
         (tuple(i), tuple(t))
-        for i, t in zip(image_points.tolist(), template_points.tolist())
+        for i, t in zip(matched.image_points.tolist(), matched.template_points.tolist())
     }
     expected = {
         (tuple(image_keypoints[i].tolist()), tuple(template_keypoints[t].tolist()))
