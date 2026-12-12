@@ -2,7 +2,8 @@ import itertools
 import math
 from collections import defaultdict
 from collections.abc import Sequence
-from typing import NamedTuple, cast
+from dataclasses import dataclass
+from typing import cast
 
 import cv2
 import numpy as np
@@ -25,15 +26,20 @@ f32Array = NDArray[np.float32]
 u8Array = NDArray[np.uint8]
 
 
-class Features(NamedTuple):
+@dataclass(kw_only=True)
+class Features:
     """Normalized (x, y) points and their binary descriptors, one row per point."""
 
     points: f32Array
     descriptors: u8Array
 
 
-class Matches(NamedTuple):
-    """Corresponding normalized points and weights, best matches first."""
+@dataclass(kw_only=True)
+class Matches:
+    """Corresponding normalized points and weights, best matches first.
+
+    Pass template points first to `fit`, then image points and weights.
+    """
 
     image_points: f32Array
     template_points: f32Array
@@ -97,14 +103,16 @@ def detect_features(image: u8Array) -> Features:
 
     if not keypoints:  # descriptors is None rather than an empty array in this case
         no_descriptors = np.empty((0, DESCRIPTOR_BITS // 8), dtype=np.uint8)
-        return Features(np.empty((0, 2), dtype=np.float32), no_descriptors)
+        return Features(
+            points=np.empty((0, 2), dtype=np.float32), descriptors=no_descriptors
+        )
 
     keypoints_array = np.array([kp.pt for kp in keypoints], dtype=np.float32)
     # cv2.resize aligns pixel centers, so a small-image coordinate maps back as
     # (x + 0.5) / ratio - 0.5.
     ratio = TARGET_MAX_SIZE / max_size
     keypoints_array = ((keypoints_array + 0.5) / ratio - 0.5) / max_size
-    return Features(keypoints_array, cast(u8Array, descriptors))
+    return Features(points=keypoints_array, descriptors=cast(u8Array, descriptors))
 
 
 def _strongest_per_scale(
@@ -173,7 +181,9 @@ def match_features(image: Features, template: Features) -> Matches:
     template_points.flags.writeable = False
     weights.flags.writeable = False
 
-    return Matches(image_points, template_points, weights)
+    return Matches(
+        image_points=image_points, template_points=template_points, weights=weights
+    )
 
 
 def _hamming_top2(

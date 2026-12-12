@@ -124,8 +124,8 @@ def test_match_features_keeps_only_mutual_nearest_neighbors() -> None:
     template_keypoints = np.arange(6, dtype=np.float32).reshape(3, 2) + 100
 
     matched = register.match_features(
-        register.Features(image_keypoints, image_descriptors),
-        register.Features(template_keypoints, template_descriptors),
+        register.Features(points=image_keypoints, descriptors=image_descriptors),
+        register.Features(points=template_keypoints, descriptors=template_descriptors),
     )
 
     matches = {
