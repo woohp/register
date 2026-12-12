@@ -107,9 +107,7 @@ def test_register_rescaled_copy_maps_pixel_centers(scale: float) -> None:
 
 def test_match_features_keeps_only_mutual_nearest_neighbors() -> None:
     rng = np.random.default_rng(0)
-    template_descriptors = rng.integers(
-        0, 256, (3, register.DESCRIPTOR_BITS // 8), dtype=np.uint8
-    )
+    template_descriptors = rng.integers(0, 256, (3, 64), dtype=np.uint8)
     near_copy = template_descriptors[0].copy()
     near_copy[:5] ^= 1  # 5 bits away from template descriptor 0
     # Image keypoints 0 and 1 both have template keypoint 0 as their best match;
@@ -151,3 +149,19 @@ def test_matching_requires_a_runner_up_on_both_sides(n: int) -> None:
         matches = register.match_features(image, template)
         assert matches.image_points.shape == matches.template_points.shape == (0, 2)
         assert matches.weights.shape == (0,)
+
+
+@pytest.mark.parametrize("width", [32, 64])
+def test_match_weights_use_fraction_of_differing_bits(width: int) -> None:
+    # Flip one bit per byte: the same relative distance for ORB and TEBLID.
+    points = np.eye(2, dtype=np.float32)
+    descriptors = np.zeros((2, width), dtype=np.uint8)
+    descriptors[1] = 255
+    image = register.Features(points=points, descriptors=descriptors ^ np.uint8(1))
+    template = register.Features(points=points, descriptors=descriptors)
+
+    matches = register.match_features(image, template)
+    assert len(matches.weights) == 2
+    np.testing.assert_allclose(
+        matches.weights, np.exp(-register.MATCH_WEIGHT_DECAY / 8)
+    )

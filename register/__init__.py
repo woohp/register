@@ -13,13 +13,11 @@ from .transforms import Transform
 
 TARGET_MAX_SIZE = 1_200
 MAX_KEYPOINTS = 2_000  # BRISK keypoints kept per image, shared across scales
-DESCRIPTOR_BITS = 512
 # Hamming-distance margins (in bits) by which a match must beat the runner-up:
 # an image keypoint's best template match must be clearly better than its second best,
 # and a template keypoint's best image match must be unique.
 IMAGE_MATCH_MARGIN = 10
 TEMPLATE_MATCH_MARGIN = 1
-# Match weights are exp(-MATCH_WEIGHT_DECAY * distance / DESCRIPTOR_BITS).
 MATCH_WEIGHT_DECAY = 20
 
 f32Array = NDArray[np.float32]
@@ -164,10 +162,8 @@ def match_features(image: Features, template: Features) -> Matches:
     keep_image = image_unambiguous & mutual & template_unambiguous[best_template]
 
     matched_template = best_template[keep_image]
-    weights = np.exp(
-        image_top2_distances[keep_image, 0].astype(np.float32)
-        * (-MATCH_WEIGHT_DECAY / DESCRIPTOR_BITS)
-    )
+    distances = image_top2_distances[keep_image, 0].astype(np.float32)
+    weights = _match_weights(distances, image.descriptors.shape[1])
 
     image_points = image.points[keep_image]
     template_points = template.points[matched_template]
@@ -184,6 +180,11 @@ def match_features(image: Features, template: Features) -> Matches:
     return Matches(
         image_points=image_points, template_points=template_points, weights=weights
     )
+
+
+def _match_weights(distances: f32Array, descriptor_bytes: int) -> f32Array:
+    """Decay by the fraction of differing bits, independent of descriptor width."""
+    return np.exp(distances * (-MATCH_WEIGHT_DECAY / (8 * descriptor_bytes)))
 
 
 def _no_matches() -> Matches:
