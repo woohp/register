@@ -48,18 +48,20 @@ def test_keypoint_cap_keeps_every_scale() -> None:
 
 
 @pytest.mark.parametrize(
-    "transform",
+    ("transform", "min_improvement"),
     [
-        PerspectiveTransform(),
-        AffineTransform(),
-        RigidTransform(),
-        SimilarityTransform(),
-        AnisotropicSimilarityTransform(),
-        BernsteinTransform(degrees=2),
+        (PerspectiveTransform(), 6.0),
+        (AffineTransform(), 1.5),
+        (RigidTransform(), 1.5),
+        (SimilarityTransform(), 1.5),
+        (AnisotropicSimilarityTransform(), 1.5),
+        (BernsteinTransform(degrees=2), 6.0),
     ],
 )
 def test_register_image1_transforms(
-    images: tuple[NDArray[np.uint8], NDArray[np.uint8]], transform: Transform
+    images: tuple[NDArray[np.uint8], NDArray[np.uint8]],
+    transform: Transform,
+    min_improvement: float,
 ) -> None:
     image, template = images
     register.register_image(image, template, transform)
@@ -68,9 +70,11 @@ def test_register_image1_transforms(
     method_name = type(transform).__name__.replace("Transform", "").lower()
     Image.fromarray(registered_image).save(f"registered_{method_name}.png")
 
-    # Unregistered ink overlap is ~0.03; even rigid fits (the page has perspective)
-    # roughly double it.
-    assert ink_dice(registered_image, template) > 1.5 * ink_dice(image, template)
+    # Only perspective and Bernstein can model this page's perspective distortion.
+    # Their overlap should beat even a good affine fit (~5x unregistered).
+    assert ink_dice(registered_image, template) > min_improvement * ink_dice(
+        image, template
+    )
 
 
 def ink_dice(image: NDArray[np.uint8], template: NDArray[np.uint8]) -> float:
